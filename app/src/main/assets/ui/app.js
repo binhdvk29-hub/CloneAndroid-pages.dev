@@ -1,0 +1,771 @@
+let state = {
+  schedulerRunning: false,
+  settings: {},
+  proxyGroups: [],
+  accounts: [],
+  shifts: [],
+  logs: []
+};
+
+let editMode = { kind: 'account', accountId: null };
+
+async function api(url, method = 'GET', body = null) {
+  const opts = { method, headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+function fmtNum(n) {
+  const num = Number(n || 0);
+  if (!num) return '0';
+  if (num >= 1e9) return (num / 1e9).toFixed(2) + 'B';
+  if (num >= 1e6) return (num / 1e6).toFixed(2) + 'M';
+  if (num >= 1e3) return (num / 1e3).toFixed(1) + 'K';
+  return String(num);
+}
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function statusBadge(st) {
+  if (st === 'RUNNING') return `<span class="badge b-run">Đang cày</span>`;
+  if (st === 'TRANSFERRING') return `<span class="badge b-warn">Đang dồn Thư</span>`;
+  if (st === 'STARTING' || st === 'LOGGING_IN') return `<span class="badge b-warn">${esc(st)}</span>`;
+  if (st === 'PAUSED_VISIBLE') return `<span class="badge b-main">Đang xem trực tiếp</span>`;
+  if (st === 'ERROR') return `<span class="badge b-err">Lỗi</span>`;
+  return `<span class="badge b-off">Đang dừng</span>`;
+}
+
+function renderAll() {
+  const accounts = state.accounts || [];
+  const running = accounts.filter((a) => ['RUNNING', 'LOGGING_IN', 'STARTING', 'TRANSFERRING'].includes(a.runtime?.status));
+  const totalHeap = accounts.reduce((s, a) => s + (Number(a.runtime?.heapMb) || 0), 0);
+  const totalKnbSent = accounts.reduce((s, a) => s + (Number(a.stats?.totalKnbSent) || 0), 0);
+  const totalItemsSent = accounts.reduce((s, a) => s + (Number(a.stats?.totalItemsSent) || 0), 0);
+  const mains = accounts.filter((a) => a.role === 'MAIN');
+  const sys = state.system || {};
+  const ramPct = Number(sys.ramPercent || 0);
+  const ramColor = ramPct >= 85 ? 'var(--red)' : ramPct >= 72 ? 'var(--accent)' : 'var(--green)';
+  const ramMainText = sys.totalRamGb
+    ? `<span style="color:${ramColor}">${sys.usedRamGb} / ${sys.totalRamGb} GB (${ramPct}%)</span>`
+    : `${totalHeap.toFixed(1)} MB`;
+  const ramSubText = sys.totalRamGb
+    ? `Trống: ${sys.freeRamGb} GB • Slot: ${sys.activeSlots || 0}/8 • JS Heap: ${totalHeap.toFixed(0)} MB`
+    : 'Multi-WebView siêu tiết kiệm RAM';
+
+  const qSum = state.queueSummary || {};
+  const bossInfo = qSum.bossHk || {};
+  const queueSub = qSum.totalEnabled
+    ? `Xong ngày: <b>${qSum.farmDoneCount || 0}/${qSum.totalEnabled}</b> (${qSum.schedulerMode === 'FIXED_SHIFT' ? 'Xoay ca' : 'Cuốn chiếu'})`
+    : (state.schedulerRunning ? '🟢 Hệ thống đang chạy' : '⚪ Chế độ chờ');
+  const bossSub = bossInfo.active
+    ? `👹 Đang đánh Boss <b>${esc(bossInfo.label)}</b> (${bossInfo.doneCount || 0}/${bossInfo.totalEnabled || 0} xong • ${bossInfo.effectiveMode === 'ALL_GROUPS_BURST' ? 'Đa Proxy' : 'Tiếp sức'})`
+    : (bossInfo.nextLabel ? `👹 Boss HK kế tiếp: ${esc(bossInfo.nextLabel)} (còn ${bossInfo.minutesUntilNext ?? '?'}p)` : `Giới hạn: ${state.settings?.maxConcurrentTabs || 4} tab`);
+
+  document.getElementById('statsGrid').innerHTML = `
+    <div class="card">
+      <div class="stat-label">Tổng Tài Khoản</div>
+      <div class="stat-val">${accounts.length} <span style="font-size:12px;color:var(--muted)">(${mains.length} Chính / ${accounts.length - mains.length} Clone)</span></div>
+      <div class="stat-sub">${state.schedulerRunning ? '🟢 Đang chạy' : '⚪ Chế độ chờ'} • ${queueSub}</div>
+    </div>
+    <div class="card">
+      <div class="stat-label">Đang Online &amp; Boss HK</div>
+      <div class="stat-val">${running.length} slot <span style="font-size:12px;color:var(--muted)">(Max ${state.settings?.maxConcurrentTabs || 4})</span></div>
+      <div class="stat-sub">${bossSub}</div>
+    </div>
+    <div class="card">
+      <div class="stat-label">RAM Điện Thoại</div>
+      <div class="stat-val">${ramMainText}</div>
+      <div class="stat-sub">${ramSubText}</div>
+    </div>
+    <div class="card">
+      <div class="stat-label">Tổng Đã Dồn Về Main</div>
+      <div class="stat-val">${fmtNum(totalKnbSent)} KNB</div>
+      <div class="stat-sub">+ ${totalItemsSent} đồ qua Thư <button class="sm" id="btnResetTransferStats" style="margin-left:4px;padding:1px 6px;">🗑 Reset</button></div>
+    </div>
+  `;
+
+  const shifts = state.shifts || [];
+  document.getElementById('proxyStrip').innerHTML = shifts.map((sh) => {
+    const warn = sh.onlineCount >= sh.cap ? 'full' : '';
+    const rotateBtn = sh.needsRotation && sh.totalShifts > 1
+      ? `<button class="sm info" data-rotate="${esc(sh.groupId)}">🔄 Đổi Ca (${sh.currentShiftIdx + 1}/${sh.totalShifts})</button>`
+      : '';
+    return `
+      <div class="proxy-chip ${warn}">
+        <div>
+          <div style="font-weight:700">${esc(sh.groupName)} ${sh.proxyUrl ? `<span class="muted">(${esc(sh.proxyUrl)})</span>` : ''}</div>
+          <div class="muted">Online: <b>${sh.onlineCount}/${sh.cap}</b> | Tổng gán: ${sh.totalAccounts} acc</div>
+        </div>
+        ${rotateBtn}
+      </div>
+    `;
+  }).join('');
+
+  document.getElementById('accCountHint').textContent = `${accounts.length} tài khoản`;
+
+  const pxMap = new Map((state.proxyGroups || []).map((g) => [g.id, g]));
+  document.getElementById('accountsTbody').innerHTML = accounts.map((acc) => {
+    const rt = acc.runtime || {};
+    const px = pxMap.get(acc.proxyGroupId || 'direct');
+    const isOnline = ['RUNNING', 'LOGGING_IN', 'STARTING', 'TRANSFERRING'].includes(rt.status);
+    const vnDate = state.queueSummary?.vnDate || '';
+    const isDoneToday = Boolean(vnDate && acc.dailyProgress?.farmDoneDate === vnDate);
+    const tel = rt.telemetry || {};
+    const dtTxt = tel.daTauQuest ? `DT: ${esc(tel.daTauQuest)}` : '';
+    const pbTxt = typeof tel.pbDone === 'boolean' ? ` | PB: ${tel.pbDone ? 'Xong' : 'Chưa'}` : '';
+    const knbTxt = tel.knbSummary ? ` | KNB: ${esc(tel.knbSummary)}` : '';
+    const dhbTxt = tel.daiHongBao ? ` | ĐHB: ${esc(tel.daiHongBao)}` : '';
+    const hkTxt = tel.bossHoangKim ? ` | HK: ${esc(tel.bossHoangKim)}` : '';
+    const waitList = Array.isArray(rt.waitingFor) ? rt.waitingFor : [];
+    const waitTxt = rt.status === 'RUNNING' && waitList.length > 0
+      ? `<span class="muted">⏳ Chờ để out: ${esc(waitList.join(', '))}</span>`
+      : '';
+    const doneTag = isDoneToday ? `<span class="badge b-run" style="margin-right:4px">✅ Xong ngày</span>` : '';
+    const progress = [doneTag + (rt.actionStatus || rt.phase || ''), dtTxt + pbTxt + knbTxt + dhbTxt + hkTxt, waitTxt].filter(Boolean).join('<br>');
+    const targetPrefix = acc.role === 'MAIN' ? 'Dồn đi' : 'Về';
+    const slotLabel = rt.slotIndex ? ` (slot ${rt.slotIndex})` : '';
+
+    return `
+      <tr>
+        <td><span class="badge ${acc.role === 'MAIN' ? 'b-main' : 'b-clone'}">${acc.role}</span></td>
+        <td>
+          <div><b>${esc(acc.username)}</b> ${acc.charName ? `— <span style="color:#fbbf24">${esc(acc.charName)}</span>` : (acc.role === 'MAIN' ? `<span style="color:#fbbf24;font-size:11px"> (⏳ Chưa có tên NV)</span>` : '')}</div>
+          <div class="muted">${esc(rt.mapName || '')}${acc.transferConfig?.targetMainCharName ? ` → ${targetPrefix}: ${esc(acc.transferConfig.targetMainCharName)}` : ''}</div>
+        </td>
+        <td>
+          <div>${esc(px?.name || acc.proxyGroupId)}</div>
+          <div class="muted">${acc.shiftGroup > 0 ? `Ca #${acc.shiftGroup}` : 'Cuốn chiếu'}${slotLabel}</div>
+        </td>
+        <td>
+          ${statusBadge(rt.status)}
+          ${rt.error ? `<div class="muted" style="color:#fca5a5">${esc(rt.error)}</div>` : ''}
+        </td>
+        <td>
+          <div>Bạc: <b>${fmtNum(rt.gold)}</b></div>
+          <div class="muted">KNB: ${fmtNum(rt.knb)}</div>
+        </td>
+        <td style="max-width:250px">${progress || '<span class="muted">—</span>'}</td>
+        <td>
+          <div>${fmtNum(acc.stats?.totalKnbSent)} KNB</div>
+          <div class="muted">${acc.stats?.totalItemsSent || 0} đồ (${acc.stats?.totalTransfers || 0} lần)</div>
+        </td>
+        <td>${rt.heapMb ? `${rt.heapMb} MB` : '—'}</td>
+        <td>
+          <div style="display:flex;flex-wrap:wrap;gap:4px">
+            ${isOnline
+              ? `<button class="sm danger" data-act="stop" data-id="${esc(acc.id)}">Dừng</button>`
+              : `<button class="sm success" data-act="start" data-id="${esc(acc.id)}">Chạy</button>`}
+            <button class="sm" data-act="visible" data-id="${esc(acc.id)}" title="Mở màn hình xem trực tiếp trên điện thoại">👁 Xem</button>
+            ${acc.role === 'MAIN' ? `<button class="sm info" data-act="scan-name" data-id="${esc(acc.id)}">🔍 Quét tên</button>` : ''}
+            <button class="sm info" data-act="transfer" data-id="${esc(acc.id)}">${acc.role === 'MAIN' ? '📦 Thu/Dồn' : '📦 Dồn Thư'}</button>
+            <button class="sm" data-act="edit" data-id="${esc(acc.id)}">⚙ Sửa</button>
+            <button class="sm danger" data-act="del" data-id="${esc(acc.id)}">✕</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  renderLogs();
+}
+
+function renderLogs() {
+  const box = document.getElementById('logsBox');
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  box.innerHTML = (state.logs || []).map((l) => {
+    const t = new Date(l.at).toLocaleTimeString('vi-VN', { hour12: false });
+    const cls = l.level === 'success' ? 'log-success' : l.level === 'warn' ? 'log-warn' : l.level === 'error' ? 'log-error' : '';
+    return `<div class="log-line ${cls}"><span class="log-time">[${t}]</span><span class="log-tag">[${esc(l.tag)}]</span>${esc(l.message)}</div>`;
+  }).join('');
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function openAccountDialog({ kind, account = null }) {
+  editMode = { kind, accountId: account?.id || null };
+  const isPreset = kind === 'preset';
+  document.getElementById('dlgAccTitle').textContent = isPreset
+    ? 'Áp dụng Preset Auto & Dồn Đồ cho TẤT CẢ CLONE'
+    : (account ? `Sửa tài khoản: ${account.username}` : 'Thêm Tài khoản mới');
+
+  const ac = account?.autoConfig || {
+    on: true, dt: true, ldtMua: true, pd: true, st: true, stUseMax: 0, pb: true, tbk: true,
+    afterDailyEnabled: !isPreset || true, afterDailyFarm: true, farmMap: 'Mạc Bắc Thảo Nguyên',
+    thap: false, onlyTowerHetAction: 'FARM', onlyTowerStMax: 0, afterTowerHetAction: 'FARM', afterTowerStMax: 0,
+    qua: true, khan: true, ttl: true, tt2: true, theGiaoDich: false, knbMua: 0,
+    doiNguyenLieu: [], dungDaiHongBao: true
+  };
+  const dnlList = Array.isArray(ac.doiNguyenLieu) ? ac.doiNguyenLieu : [];
+  const normDnl = (s) => String(s || '')
+    .trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[đĐ]/g, 'd').toLowerCase().replace(/\s+/g, ' ');
+  const hasDaiHongBao = dnlList.some((x) => normDnl(x).includes('dai hong bao'));
+  const hasAllOthers = dnlList.some((x) => x === '__ALL_OTHERS__' || x === '*');
+  const customDnlItems = dnlList.filter((x) => x !== '__ALL_OTHERS__' && x !== '*' && !normDnl(x).includes('dai hong bao'));
+  const tc = account?.transferConfig || {
+    enabled: true, targetMainCharName: '', keepKnb: 0, sendKnbThreshold: 1000,
+    intervalMinutes: 60, transferAfterDaily: true,
+    categories: ['vlmt', 'ttk', 'rngua', 'hkmp', 'hk', 'bk', 'dophotim']
+  };
+  const cats = new Set(tc.categories || []);
+  const proxyOpts = (state.proxyGroups || []).map((g) => `<option value="${esc(g.id)}" ${(account?.proxyGroupId || 'direct') === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
+  const mainOpts = [`<option value="">-- Tự chọn Nick Chính đầu tiên --</option>`]
+    .concat((state.accounts || []).filter((a) => a.role === 'MAIN').map((m) => `<option value="${esc(m.id)}" ${account?.mainAccountId === m.id ? 'selected' : ''}>${esc(m.charName || m.username)}</option>`))
+    .join('');
+
+  document.getElementById('dlgAccBody').innerHTML = `
+    ${isPreset ? `<p class="muted">Lưu ý: cấu hình dưới đây sẽ cập nhật đồng loạt toàn bộ tài khoản có vai trò <b>CLONE</b>.</p>` : `
+    <div class="grid-2">
+      <div class="field"><label>Tên đăng nhập</label><input type="text" id="fUser" value="${esc(account?.username || '')}" /></div>
+      <div class="field"><label>Mật khẩu ${account ? '(để trống = giữ nguyên)' : ''}</label><input type="password" id="fPass" value="${account ? '••••••' : ''}" /></div>
+      <div class="field"><label>Vai trò</label>
+        <select id="fRole">
+          <option value="CLONE" ${(account?.role || 'CLONE') === 'CLONE' ? 'selected' : ''}>CLONE (Cày & Dồn tài nguyên)</option>
+          <option value="MAIN" ${account?.role === 'MAIN' ? 'selected' : ''}>MAIN (Nick Chính nhận tài nguyên)</option>
+        </select>
+      </div>
+      <div class="field"><label>Tên nhân vật (tự nhận khi vào game)</label><input type="text" id="fChar" value="${esc(account?.charName || '')}" /></div>
+      <div class="field"><label>Nhóm IP / Proxy</label><select id="fProxy">${proxyOpts}</select></div>
+      <div class="field"><label>Số Ca cố định (0 = tự xếp)</label><input type="number" id="fShift" min="0" value="${account?.shiftGroup || 0}" /></div>
+      <div class="field"><label>Gửi về Nick Chính</label><select id="fMainId">${mainOpts}</select></div>
+    </div>
+    <hr class="sep" />`}
+
+    <h4 style="margin:0 0 6px 0;">Cài đặt AutoPilot (Lõi đồng bộ v107)</h4>
+    <div class="checks">
+      <label class="chk"><input type="checkbox" id="aOn" ${ac.on ? 'checked' : ''} /> Bật AutoPilot</label>
+      <label class="chk"><input type="checkbox" id="aDt" ${ac.dt ? 'checked' : ''} /> Dã Tẩu</label>
+      <label class="chk"><input type="checkbox" id="aLdtMua" ${ac.ldtMua ? 'checked' : ''} /> Mua LBDT KTC</label>
+      <label class="chk"><input type="checkbox" id="aPd" ${ac.pd ? 'checked' : ''} /> Phong Đăng</label>
+      <label class="chk"><input type="checkbox" id="aSt" ${ac.st ? 'checked' : ''} /> Boss Sát Thủ</label>
+      <label class="chk"><input type="checkbox" id="aPb" ${ac.pb ? 'checked' : ''} /> Phó Bản</label>
+      <label class="chk"><input type="checkbox" id="aTbk" ${ac.tbk ? 'checked' : ''} /> Thủ Bảo Khố</label>
+      <label class="chk"><input type="checkbox" id="aThap" ${ac.thap ? 'checked' : ''} /> Chỉ Leo Tháp</label>
+      <label class="chk"><input type="checkbox" id="aQua" ${ac.qua ? 'checked' : ''} /> Nhận Quà</label>
+      <label class="chk"><input type="checkbox" id="aKhan" ${ac.khan ? 'checked' : ''} /> Khẩn / Phúc Lợi</label>
+      <label class="chk"><input type="checkbox" id="aTtl" ${ac.ttl ? 'checked' : ''} /> Tiên Thảo Lộ</label>
+      <label class="chk"><input type="checkbox" id="aTt2" ${ac.tt2 ? 'checked' : ''} /> Tiên Thảo Lộ ĐB</label>
+      <label class="chk"><input type="checkbox" id="aGd" ${ac.theGiaoDich ? 'checked' : ''} /> Mua Thẻ Giao Dịch</label>
+      <label class="chk"><input type="checkbox" id="aAfter" ${ac.afterDailyEnabled ? 'checked' : ''} /> Xong ngày → Luyện công / Tháp</label>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label>Số LB Sát Thủ dùng tối đa/ngày (0 = không giới hạn)</label><input type="number" id="aStMax" min="0" value="${ac.stUseMax || 0}" /></div>
+      <div class="field"><label>Map Luyện công (130+)</label>
+        <select id="aFarmMap">
+          <option value="Mạc Bắc Thảo Nguyên" ${ac.farmMap === 'Mạc Bắc Thảo Nguyên' ? 'selected' : ''}>Mạc Bắc Thảo Nguyên</option>
+          <option value="Vi sơn đảo" ${ac.farmMap === 'Vi sơn đảo' ? 'selected' : ''}>Vi sơn đảo</option>
+        </select>
+      </div>
+      <div class="field"><label>Hết 1000 tầng Tháp → Làm gì</label>
+        <select id="aThapHet">
+          <option value="FARM" ${ac.onlyTowerHetAction !== 'SAT_THU' ? 'selected' : ''}>Luyện công - Chọn map</option>
+          <option value="SAT_THU" ${ac.onlyTowerHetAction === 'SAT_THU' ? 'selected' : ''}>Đánh Boss ST → Luyện công</option>
+        </select>
+      </div>
+      <div class="field"><label>Mua KNB mỗi ngày</label><input type="number" id="aKnbMua" min="0" max="1000" value="${ac.knbMua || 0}" /></div>
+    </div>
+
+    <hr class="sep" />
+    <h4 style="margin:0 0 6px 0;">Đổi Nguyên Liệu Thừa (Ưu tiên Đại Hồng Bao trước)</h4>
+    <div class="checks">
+      <label class="chk"><input type="checkbox" id="aDnlDaiHongBao" ${hasDaiHongBao ? 'checked' : ''} /> 1. Đại Hồng Bao (Luôn đổi trước #1)</label>
+      <label class="chk"><input type="checkbox" id="aDnlAllOthers" ${hasAllOthers ? 'checked' : ''} /> 2. Đổi tất cả các loại còn lại</label>
+      <label class="chk"><input type="checkbox" id="aDungDhb" ${ac.dungDaiHongBao !== false ? 'checked' : ''} /> 🧧 Tự động mở/dùng Đại Hồng Bao</label>
+    </div>
+    <div class="field">
+      <label>Mục đổi cụ thể ưu tiên sau Đại Hồng Bao (cách nhau bằng dấu phẩy)</label>
+      <input type="text" id="aDnlCustom" value="${esc(customDnlItems.join(', '))}" placeholder="VD: Tiểu Hồng Bao, Rương Quà" />
+    </div>
+    <div class="muted" id="aDnlOrderHint"></div>
+
+    <hr class="sep" />
+    <h4 style="margin:0 0 6px 0;">${account?.role === 'MAIN' ? 'Nhận &amp; Chuyển tiếp Thư cho Nick Chính (Main)' : 'Tự động Dồn Tài Nguyên (Hòm Thư → Nick Chính: KNB không khóa &amp; Đồ)'}</h4>
+    <div class="checks">
+      <label class="chk"><input type="checkbox" id="tEnabled" ${tc.enabled ? 'checked' : ''} /> ${account?.role === 'MAIN' ? 'Tự động thu Thư &amp; gửi tiếp KNB/Đồ đi' : 'Tự động gửi Thư dồn về Main'}</label>
+      <label class="chk"><input type="checkbox" id="tAfterDaily" ${tc.transferAfterDaily !== false ? 'checked' : ''} /> Dồn ngay trước khi Đổi Ca / Out</label>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label>${account?.role === 'MAIN' ? 'Tên nhân vật nhận Thư từ Main (để trống = chỉ nhận thư; điền tên = Main tự dồn KNB đi)' : 'Tên Nhân Vật Chính (ưu tiên nếu khác mặc định)'}</label><input type="text" id="tMainName" value="${esc(tc.targetMainCharName || '')}" placeholder="${account?.role === 'MAIN' ? 'VD: TenNhanVatTongKNB' : 'Để trống = lấy tự động theo Nick Chính'}" /></div>
+      <div class="field"><label>Chu kỳ kiểm tra &amp; dồn đồ (phút)</label><input type="number" id="tInterval" min="10" value="${tc.intervalMinutes || 60}" /></div>
+      <div class="field"><label>KNB không khóa giữ lại</label><input type="number" id="tKeepKnb" min="0" value="${tc.keepKnb ?? 0}" /></div>
+      <div class="field"><label>Ngưỡng KNB không khóa tối thiểu mới gửi</label><input type="number" id="tThresholdKnb" min="0" value="${tc.sendKnbThreshold ?? 1000}" /></div>
+    </div>
+    <div class="field"><label>Loại vật phẩm tự động gom gửi Thư về Chính</label></div>
+    <div class="checks">
+      <label class="chk"><input type="checkbox" class="tCat" value="vlmt" ${cats.has('vlmt') ? 'checked' : ''} /> Võ Lâm Mật Tịch</label>
+      <label class="chk"><input type="checkbox" class="tCat" value="ttk" ${cats.has('ttk') ? 'checked' : ''} /> Tẩy Tủy Kinh</label>
+      <label class="chk"><input type="checkbox" class="tCat" value="rngua" ${cats.has('rngua') ? 'checked' : ''} /> Rương Ngựa</label>
+      <label class="chk"><input type="checkbox" class="tCat" value="hkmp" ${cats.has('hkmp') ? 'checked' : ''} /> HKMP</label>
+      <label class="chk"><input type="checkbox" class="tCat" value="hk" ${cats.has('hk') ? 'checked' : ''} /> Đồ Hoàng Kim</label>
+      <label class="chk"><input type="checkbox" class="tCat" value="bk" ${cats.has('bk') ? 'checked' : ''} /> Đồ Bạch Kim</label>
+      <label class="chk"><input type="checkbox" class="tCat" value="dophotim" ${cats.has('dophotim') ? 'checked' : ''} /> Đồ Phổ / Huyền Tinh / Bảo Thạch</label>
+    </div>
+  `;
+
+  document.getElementById('dlgAccount').showModal();
+
+  const updateDnlHint = () => {
+    const order = [];
+    if (document.getElementById('aDnlDaiHongBao')?.checked) order.push('Đại Hồng Bao');
+    const customRaw = document.getElementById('aDnlCustom')?.value || '';
+    for (const part of customRaw.split(/[,;\n]+/)) {
+      const t = part.trim();
+      if (!t) continue;
+      if (normDnl(t).includes('dai hong bao')) {
+        if (!order.some((x) => normDnl(x).includes('dai hong bao'))) order.unshift(t);
+      } else if (!order.some((x) => normDnl(x) === normDnl(t))) {
+        order.push(t);
+      }
+    }
+    if (document.getElementById('aDnlAllOthers')?.checked) order.push('Tất cả các loại còn lại');
+    const hintEl = document.getElementById('aDnlOrderHint');
+    if (hintEl) {
+      hintEl.textContent = order.length > 0
+        ? `Thứ tự ưu tiên: ${order.join(' → ')}`
+        : 'Đang tắt (chưa chọn mục đổi nguyên liệu thừa nào)';
+    }
+  };
+  document.getElementById('aDnlDaiHongBao')?.addEventListener('change', updateDnlHint);
+  document.getElementById('aDnlAllOthers')?.addEventListener('change', updateDnlHint);
+  document.getElementById('aDnlCustom')?.addEventListener('input', updateDnlHint);
+  updateDnlHint();
+}
+
+function collectAutoAndTransferForm() {
+  const normDnl = (s) => String(s || '')
+    .trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[đĐ]/g, 'd').toLowerCase().replace(/\s+/g, ' ');
+  const doiNguyenLieu = [];
+  const seenDnl = new Set();
+  if (document.getElementById('aDnlDaiHongBao')?.checked) {
+    doiNguyenLieu.push('Đại Hồng Bao');
+    seenDnl.add('dai hong bao');
+  }
+  const customRaw = document.getElementById('aDnlCustom')?.value || '';
+  for (const part of customRaw.split(/[,;\n]+/)) {
+    const t = part.trim();
+    if (!t) continue;
+    const k = normDnl(t);
+    if (!k || seenDnl.has(k)) continue;
+    seenDnl.add(k);
+    if (k.includes('dai hong bao')) doiNguyenLieu.unshift(t);
+    else doiNguyenLieu.push(t);
+  }
+  if (document.getElementById('aDnlAllOthers')?.checked) {
+    doiNguyenLieu.push('__ALL_OTHERS__');
+  }
+
+  const autoConfig = {
+    on: document.getElementById('aOn').checked,
+    dt: document.getElementById('aDt').checked,
+    ldtMua: document.getElementById('aLdtMua').checked,
+    pd: document.getElementById('aPd').checked,
+    st: document.getElementById('aSt').checked,
+    stUseMax: Number(document.getElementById('aStMax').value || 0),
+    pb: document.getElementById('aPb').checked,
+    tbk: document.getElementById('aTbk').checked,
+    thap: document.getElementById('aThap').checked,
+    qua: document.getElementById('aQua').checked,
+    khan: document.getElementById('aKhan').checked,
+    ttl: document.getElementById('aTtl').checked,
+    tt2: document.getElementById('aTt2').checked,
+    theGiaoDich: document.getElementById('aGd').checked,
+    knbMua: Number(document.getElementById('aKnbMua').value || 0),
+    afterDailyEnabled: document.getElementById('aAfter').checked,
+    afterDailyFarm: document.getElementById('aAfter').checked,
+    farmMap: document.getElementById('aFarmMap').value,
+    onlyTowerHetAction: document.getElementById('aThapHet').value,
+    afterTowerHetAction: document.getElementById('aThapHet').value,
+    doiNguyenLieu,
+    dungDaiHongBao: document.getElementById('aDungDhb').checked
+  };
+  const transferConfig = {
+    enabled: document.getElementById('tEnabled').checked,
+    transferAfterDaily: document.getElementById('tAfterDaily').checked,
+    targetMainCharName: document.getElementById('tMainName').value.trim(),
+    intervalMinutes: Number(document.getElementById('tInterval').value || 60),
+    keepKnb: Number(document.getElementById('tKeepKnb').value || 0),
+    sendKnbThreshold: Number(document.getElementById('tThresholdKnb').value || 0),
+    categories: Array.from(document.querySelectorAll('.tCat:checked')).map((c) => c.value)
+  };
+  return { autoConfig, transferConfig };
+}
+
+document.getElementById('btnSaveAccount').addEventListener('click', async () => {
+  try {
+    const { autoConfig, transferConfig } = collectAutoAndTransferForm();
+    if (editMode.kind === 'preset') {
+      const res = await api('/api/accounts/preset', 'POST', { autoConfig, transferConfig });
+      document.getElementById('dlgAccount').close();
+      alert(`Đã cập nhật Preset cho ${res.updatedCount} Clone!`);
+      return;
+    }
+
+    const payload = {
+      id: editMode.accountId || undefined,
+      username: document.getElementById('fUser').value.trim(),
+      password: document.getElementById('fPass').value,
+      role: document.getElementById('fRole').value,
+      charName: document.getElementById('fChar').value.trim(),
+      proxyGroupId: document.getElementById('fProxy').value,
+      shiftGroup: Number(document.getElementById('fShift').value || 0),
+      mainAccountId: document.getElementById('fMainId').value,
+      pushRunning: true,
+      autoConfig,
+      transferConfig
+    };
+    await api('/api/accounts', 'POST', payload);
+    document.getElementById('dlgAccount').close();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+document.getElementById('btnSaveAutoAllTabs').addEventListener('click', async () => {
+  if (!confirm('Áp dụng các tùy chọn AutoPilot đang chọn cho TẤT CẢ tài khoản (Chính & Clone)?')) return;
+  try {
+    const { autoConfig } = collectAutoAndTransferForm();
+    const res = await api('/api/accounts/apply-auto-all', 'POST', { autoConfig });
+    document.getElementById('dlgAccount').close();
+    alert(`Đã lưu & áp dụng tùy chọn Auto cho ${res.updatedCount} tài khoản (${res.pushedRunningCount} đang chạy)!`);
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+document.getElementById('btnStartAll').onclick = () => api('/api/system/start-all', 'POST').catch((e) => alert(e.message));
+document.getElementById('btnStopAll').onclick = () => api('/api/system/stop-all', 'POST').catch((e) => alert(e.message));
+document.getElementById('btnCompactPreset').onclick = async () => {
+  if (!confirm('Áp dụng Preset Farm Gọn KNB (DT + Phó Bản + Mua 1000 KNB không khóa + Train/Đổi/Mở Đại Hồng Bao + Boss HK + Dồn Thư) cho TẤT CẢ tài khoản và bật Cuốn chiếu?')) {
+    return;
+  }
+  try {
+    const res = await api('/api/accounts/apply-compact-preset', 'POST');
+    alert(`Đã áp dụng Preset Farm Gọn KNB cho ${res.updatedCount} tài khoản (${res.pushedRunningCount} đang chạy) & bật Cuốn chiếu + Boss HK!`);
+  } catch (err) {
+    alert(err.message);
+  }
+};
+document.getElementById('btnResetDailyQueue').onclick = async () => {
+  if (!confirm('Đặt lại trạng thái Đã xong ngày cho tất cả tài khoản?')) return;
+  try {
+    const res = await api('/api/system/reset-daily-queue', 'POST', {});
+    alert(`Đã đặt lại hàng chờ ngày hôm nay cho ${res.resetCount} tài khoản.`);
+  } catch (err) {
+    alert(err.message);
+  }
+};
+document.getElementById('btnClaimAll').onclick = () => api('/api/mains/claim-all', 'POST').catch((e) => alert(e.message));
+document.getElementById('btnAddAcc').onclick = () => openAccountDialog({ kind: 'account', account: null });
+document.getElementById('btnClonePreset').onclick = () => openAccountDialog({ kind: 'preset', account: null });
+
+document.getElementById('btnFreeRam').onclick = async () => {
+  const btn = document.getElementById('btnFreeRam');
+  const prevText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ Đang dọn...';
+  try {
+    const res = await api('/api/system/free-ram', 'POST');
+    const sys = res.system || {};
+    alert(`Đã dọn RAM trên ${res.tabsCleaned || 0} slot.\nRAM máy: ${sys.usedRamGb || '?'} / ${sys.totalRamGb || '?'} GB (Trống ${sys.freeRamGb || '?'} GB).`);
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
+  }
+};
+
+document.getElementById('btnExitApp').onclick = async () => {
+  if (!confirm('Thoát hoàn toàn ứng dụng và đóng tất cả tiến trình WebView để giải phóng 100% RAM?')) return;
+  try {
+    await api('/api/system/exit-app', 'POST');
+  } catch (err) {
+    alert(err.message);
+  }
+};
+
+async function refreshUpdateStatus(force = false) {
+  try {
+    const st = await api(`/api/system/update-status${force ? '?force=1' : ''}`);
+    const badge = document.getElementById('buildBadge');
+    if (badge) {
+      badge.textContent = `Multi-WebView • 1.0x • ≤8/IP • ${st.currentReleaseTag || st.currentVersion || '1.0.0'}`;
+    }
+    const btn = document.getElementById('btnUpdateApp');
+    if (btn) {
+      if (st.hasGithubUpdate) {
+        btn.classList.add('success');
+        btn.textContent = `🔄 Có bản mới (${st.githubTargetId})!`;
+      } else {
+        btn.classList.remove('success');
+        btn.textContent = '🔄 Cập nhật GitHub';
+      }
+    }
+    return st;
+  } catch {
+    return null;
+  }
+}
+
+document.getElementById('btnUpdateApp').onclick = async () => {
+  const btn = document.getElementById('btnUpdateApp');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Đang kiểm tra GitHub...';
+  }
+  try {
+    const st = await refreshUpdateStatus(true);
+    if (!st || !st.hasGithubUpdate) {
+      const errNote = st?.githubError ? `\n(${st.githubError})` : '';
+      alert(`Đang chạy bản mới nhất (${st?.currentReleaseTag || '1.0.0'}) từ GitHub (${st?.githubRepo || ''}).${errNote}`);
+      return;
+    }
+    const kindDesc = st.githubSource === 'apk'
+      ? `bản APK mới (${st.githubTargetId})`
+      : `bản cập nhật JS nóng (${st.githubTargetId}: ${st.githubNotes || ''})`;
+    if (!confirm(`Phát hiện ${kindDesc} từ GitHub.\nTải và cài đặt ngay?`)) return;
+
+    const overlay = document.getElementById('updateOverlay');
+    const msgEl = document.getElementById('updateOverlayMsg');
+    if (overlay) {
+      overlay.querySelector('div').textContent = `⬇ Đang tải ${st.githubTargetId} từ GitHub...`;
+      if (msgEl) msgEl.textContent = 'Vui lòng chờ quá trình tải hoàn tất.';
+      overlay.style.display = 'flex';
+    }
+    const res = await api('/api/system/apply-update', 'POST', {});
+    if (overlay) overlay.style.display = 'none';
+    alert(res.message || 'Cập nhật xong!');
+  } catch (err) {
+    const overlay = document.getElementById('updateOverlay');
+    if (overlay) overlay.style.display = 'none';
+    alert(err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      refreshUpdateStatus(false);
+    }
+  }
+};
+
+document.getElementById('btnBulkImport').onclick = () => {
+  document.getElementById('bulkProxy').innerHTML = (state.proxyGroups || [])
+    .map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
+  document.getElementById('dlgBulk').showModal();
+};
+document.getElementById('btnRunBulk').onclick = async () => {
+  try {
+    const res = await api('/api/accounts/bulk', 'POST', {
+      text: document.getElementById('bulkText').value,
+      defaults: {
+        role: document.getElementById('bulkRole').value,
+        proxyGroupId: document.getElementById('bulkProxy').value
+      }
+    });
+    document.getElementById('bulkText').value = '';
+    document.getElementById('dlgBulk').close();
+    alert(`Đã nhập ${res.addedCount} tài khoản.${res.skipped.length ? ' Bỏ qua trùng: ' + res.skipped.join(', ') : ''}`);
+  } catch (err) {
+    alert(err.message);
+  }
+};
+
+function renderProxyListEdit() {
+  document.getElementById('proxyListEdit').innerHTML = (state.proxyGroups || []).map((g) => `
+    <div class="proxy-chip" style="margin-bottom:6px;width:100%">
+      <div>
+        <b>${esc(g.name)}</b> <span class="muted">[${esc(g.id)}]</span>
+        <div class="muted">${g.proxyUrl ? esc(g.proxyUrl) : 'Mạng trực tiếp điện thoại'} — Max ${g.maxOnline}/IP</div>
+      </div>
+      ${g.id !== 'direct' ? `<button class="sm danger" data-del-px="${esc(g.id)}">Xóa</button>` : ''}
+    </div>
+  `).join('');
+}
+document.getElementById('btnProxyMgr').onclick = () => {
+  renderProxyListEdit();
+  document.getElementById('dlgProxy').showModal();
+};
+document.getElementById('btnAddProxy').onclick = async () => {
+  try {
+    await api('/api/proxies', 'POST', {
+      name: document.getElementById('pxName').value.trim(),
+      rawProxy: document.getElementById('pxRaw').value.trim(),
+      maxOnline: Number(document.getElementById('pxMax').value || 8)
+    });
+    document.getElementById('pxName').value = '';
+    document.getElementById('pxRaw').value = '';
+    renderProxyListEdit();
+  } catch (err) {
+    alert(err.message);
+  }
+};
+document.getElementById('proxyListEdit').addEventListener('click', async (ev) => {
+  const id = ev.target?.dataset?.delPx;
+  if (!id) return;
+  try {
+    await api(`/api/proxies/${encodeURIComponent(id)}`, 'DELETE');
+    renderProxyListEdit();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+document.getElementById('btnBatteryOpt').onclick = () => {
+  if (window.__androidNativeUi?.requestBatteryOptExemption) {
+    window.__androidNativeUi.requestBatteryOptExemption();
+  } else {
+    alert('Hãy tắt Tối ưu hóa pin cho ứng dụng trong Cài đặt Android.');
+  }
+};
+
+document.getElementById('btnSettings').onclick = () => {
+  const s = state.settings || {};
+  document.getElementById('setUrl').value = s.gameUrl || 'https://volamidle.pages.dev';
+  document.getElementById('setMaxTabs').value = s.maxConcurrentTabs ?? 4;
+  document.getElementById('setFps').value = s.fpsHeadlessMs || 130;
+  document.getElementById('setStagger').value = s.staggerLoginMs || 5000;
+  document.getElementById('setReload').value = s.softReloadMinutes || 90;
+  document.getElementById('setShiftMin').value = s.shiftDurationMinutes || 90;
+  document.getElementById('setSchedulerMode').value = s.schedulerMode === 'FIXED_SHIFT' ? 'FIXED_SHIFT' : 'DYNAMIC_QUEUE';
+  document.getElementById('setMaxAccMin').value = s.maxMinutesPerAccount || 120;
+  document.getElementById('setBossHkMode').value = ['AUTO', 'RELAY_WAVE', 'ALL_GROUPS_BURST'].includes(s.bossHkMode) ? s.bossHkMode : 'AUTO';
+  document.getElementById('setBossHkPrep').value = s.bossHkPrepMinutes ?? 3;
+  document.getElementById('setBossHkMaxFight').value = s.bossHkMaxFightMinutes ?? 7;
+  document.getElementById('setBossHkBurstTabs').value = s.bossHkBurstMaxTabs ?? 8;
+  document.getElementById('setLowRam').checked = s.lowRamMode !== false;
+  document.getElementById('setBlockAssets').checked = s.blockHeavyAssets !== false;
+  document.getElementById('setLightCanvas').checked = s.disableCanvasRender !== false;
+  document.getElementById('setShiftOn').checked = s.shiftRotationEnabled !== false;
+  document.getElementById('setShiftEarly').checked = s.autoSwitchWhenDailyDone !== false;
+  document.getElementById('setMainYield').checked = s.mainYieldSlotWhenDone !== false;
+  document.getElementById('setBossHkOn').checked = s.bossHkSchedulerEnabled !== false;
+  const batOk = window.__androidNativeUi?.isIgnoringBatteryOpt ? window.__androidNativeUi.isIgnoringBatteryOpt() : false;
+  document.getElementById('batteryStatusText').textContent = batOk
+    ? '✅ Đã cấp quyền bỏ tối ưu pin (chạy nền 24/7 ổn định).'
+    : '⚠️ Nên cấp quyền bỏ tối ưu pin để Android không đóng app khi khóa màn hình.';
+  document.getElementById('dlgSettings').showModal();
+};
+
+document.getElementById('btnSaveSettings').onclick = async () => {
+  try {
+    await api('/api/settings', 'POST', {
+      gameUrl: document.getElementById('setUrl').value.trim(),
+      maxConcurrentTabs: Number(document.getElementById('setMaxTabs').value || 0),
+      fpsHeadlessMs: Number(document.getElementById('setFps').value || 130),
+      staggerLoginMs: Number(document.getElementById('setStagger').value || 5000),
+      softReloadMinutes: Number(document.getElementById('setReload').value || 90),
+      shiftDurationMinutes: Number(document.getElementById('setShiftMin').value || 90),
+      schedulerMode: document.getElementById('setSchedulerMode').value,
+      maxMinutesPerAccount: Number(document.getElementById('setMaxAccMin').value || 120),
+      bossHkMode: document.getElementById('setBossHkMode').value,
+      bossHkPrepMinutes: Number(document.getElementById('setBossHkPrep').value || 3),
+      bossHkMaxFightMinutes: Number(document.getElementById('setBossHkMaxFight').value || 7),
+      bossHkBurstMaxTabs: Number(document.getElementById('setBossHkBurstTabs').value || 8),
+      lowRamMode: document.getElementById('setLowRam').checked,
+      blockHeavyAssets: document.getElementById('setBlockAssets').checked,
+      disableCanvasRender: document.getElementById('setLightCanvas').checked,
+      shiftRotationEnabled: document.getElementById('setShiftOn').checked,
+      autoSwitchWhenDailyDone: document.getElementById('setShiftEarly').checked,
+      mainYieldSlotWhenDone: document.getElementById('setMainYield').checked,
+      bossHkSchedulerEnabled: document.getElementById('setBossHkOn').checked
+    });
+    document.getElementById('dlgSettings').close();
+  } catch (err) {
+    alert(err.message);
+  }
+};
+
+document.getElementById('accountsTbody').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-act]');
+  if (!btn) return;
+  const act = btn.dataset.act;
+  const id = btn.dataset.id;
+  try {
+    if (act === 'start') await api(`/api/accounts/${encodeURIComponent(id)}/start`, 'POST');
+    else if (act === 'stop') await api(`/api/accounts/${encodeURIComponent(id)}/stop`, 'POST');
+    else if (act === 'visible') await api(`/api/accounts/${encodeURIComponent(id)}/visible`, 'POST');
+    else if (act === 'scan-name') {
+      const rScan = await api(`/api/accounts/${encodeURIComponent(id)}/scan-name`, 'POST');
+      if (rScan.blocked) alert(`Không thể tự mở Nick Chính: ${rScan.reason}`);
+      else if (rScan.charName) alert(`Đã quét tên nhân vật Chính: ${rScan.charName} (đã đồng bộ cho các Clone)`);
+      else if (rScan.started || rScan.pending) alert('Đang đăng nhập nhanh Nick Chính để quét tên nhân vật...');
+    } else if (act === 'transfer') {
+      const rTr = await api(`/api/accounts/${encodeURIComponent(id)}/transfer`, 'POST');
+      if (rTr.note) alert(rTr.note);
+    } else if (act === 'edit') {
+      const acc = state.accounts.find((a) => a.id === id);
+      if (acc) openAccountDialog({ kind: 'account', account: acc });
+    } else if (act === 'del') {
+      if (confirm('Xóa tài khoản này?')) await api(`/api/accounts/${encodeURIComponent(id)}`, 'DELETE');
+    }
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+document.getElementById('proxyStrip').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-rotate]');
+  if (!btn) return;
+  try {
+    await api(`/api/proxies/${encodeURIComponent(btn.dataset.rotate)}/rotate`, 'POST');
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+document.getElementById('btnClearLogUi').onclick = () => {
+  state.logs = [];
+  renderLogs();
+};
+
+document.getElementById('statsGrid').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('#btnResetTransferStats');
+  if (!btn) return;
+  if (!confirm('Đặt lại số liệu thống kê KNB/đồ đã dồn về 0?')) return;
+  try {
+    await api('/api/system/reset-transfer-stats', 'POST');
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+function connectEvents() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('state', (ev) => {
+    try {
+      state = JSON.parse(ev.data);
+      renderAll();
+    } catch {}
+  });
+  es.addEventListener('log', (ev) => {
+    try {
+      const entry = JSON.parse(ev.data);
+      state.logs.push(entry);
+      if (state.logs.length > 150) state.logs.shift();
+      renderLogs();
+    } catch {}
+  });
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectEvents, 2500);
+  };
+}
+
+api('/api/state').then((s) => {
+  state = s;
+  renderAll();
+  connectEvents();
+  refreshUpdateStatus(false);
+  setInterval(() => refreshUpdateStatus(false), 300000);
+}).catch(console.error);

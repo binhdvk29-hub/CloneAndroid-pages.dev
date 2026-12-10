@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>Clone Android pages.dev — Treo Clone & Dồn Tài Nguyên</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --panel: #131b2e;
+      --panel-2: #19233c;
+      --border: #283554;
+      --text: #e6ecf8;
+      --muted: #8b9bb8;
+      --accent: #f59e0b;
+      --green: #10b981;
+      --red: #ef4444;
+      --blue: #3b82f6;
+      --purple: #a855f7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-tap-highlight-color: transparent;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      background: #0f1626;
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .brand h1 { margin: 0; font-size: 16px; color: var(--accent); letter-spacing: .2px; }
+    .brand span { font-size: 11px; color: var(--muted); background: var(--panel-2); padding: 2px 8px; border-radius: 99px; border: 1px solid var(--border); }
+    .actions { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 7px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      touch-action: manipulation;
+    }
+    button:active { filter: brightness(1.2); }
+    button.primary { background: #b45309; border-color: var(--accent); color: #fff; }
+    button.success { background: #047857; border-color: var(--green); color: #fff; }
+    button.danger { background: #991b1b; border-color: var(--red); color: #fff; }
+    button.info { background: #1d4ed8; border-color: var(--blue); color: #fff; }
+    button.sm { padding: 5px 8px; font-size: 11px; }
+
+    .wrap { padding: 10px 12px; max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .stat-label { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .4px; }
+    .stat-val { font-size: 17px; font-weight: 700; margin-top: 3px; color: #fff; }
+    .stat-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 6px; }
+    .section-head h2 { margin: 0; font-size: 13px; color: #f8fafc; }
+
+    .proxy-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+    .proxy-chip {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      min-width: 210px;
+      flex: 1 1 220px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .proxy-chip.full { border-color: var(--accent); }
+
+    table { width: 100%; border-collapse: collapse; min-width: 760px; }
+    th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-size: 10px; text-transform: uppercase; background: #101728; position: sticky; top: 0; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-height: 440px; border: 1px solid var(--border); border-radius: 8px; }
+
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 700; }
+    .b-main { background: rgba(245,158,11,.2); color: #fbbf24; border: 1px solid rgba(245,158,11,.5); }
+    .b-clone { background: rgba(59,130,246,.2); color: #93c5fd; border: 1px solid rgba(59,130,246,.4); }
+    .b-run { background: rgba(16,185,129,.2); color: #34d399; }
+    .b-warn { background: rgba(245,158,11,.2); color: #fcd34d; }
+    .b-err { background: rgba(239,68,68,.2); color: #fca5a5; }
+    .b-off { background: rgba(148,163,184,.15); color: #94a3b8; }
+
+    .logs-box {
+      background: #070b14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      height: 190px;
+      overflow-y: auto;
+      padding: 8px;
+      font-family: monospace;
+      font-size: 11px;
+    }
+    .log-line { margin-bottom: 3px; word-break: break-word; }
+    .log-time { color: #64748b; margin-right: 5px; }
+    .log-tag { color: var(--accent); font-weight: 700; margin-right: 5px; }
+    .log-success { color: #34d399; }
+    .log-warn { color: #fbbf24; }
+    .log-error { color: #f87171; }
+
+    dialog {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0;
+      width: min(740px, 96vw);
+      max-height: 92vh;
+    }
+    dialog::backdrop { background: rgba(0,0,0,0.75); }
+    .dlg-head { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    .dlg-head h3 { margin: 0; font-size: 14px; }
+    .dlg-body { padding: 12px 14px; overflow-y: auto; max-height: 70vh; }
+    .dlg-foot { padding: 10px 14px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; }
+    .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+    .field label { font-size: 11px; color: var(--muted); font-weight: 600; }
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
+      background: #0b1120;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 9px;
+      font-size: 13px;
+      width: 100%;
+    }
+    .checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 6px; margin: 8px 0; }
+    .chk { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; background: var(--panel-2); padding: 7px 8px; border-radius: 6px; border: 1px solid var(--border); }
+    .sep { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
+    .muted { color: var(--muted); font-size: 11px; }
+
+    @media (min-width: 900px) {
+      .actions { width: auto; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Clone Android pages.dev</h1>
+      <span id="buildBadge">Multi-WebView • 1.0x • Max 8 acc/IP</span>
+    </div>
+    <div class="actions">
+      <button class="success" id="btnStartAll">▶ Chạy Tất Cả</button>
+      <button class="danger" id="btnStopAll">■ Dừng Tất Cả</button>
+      <button class="success" id="btnCompactPreset" title="Áp dụng cấu hình Farm Gọn KNB cho tất cả acc và bật Cuốn chiếu + Boss HK">⚡ Preset Farm Gọn KNB</button>
+      <button id="btnResetDailyQueue">🔄 Reset Ngày</button>
+      <button class="info" id="btnClaimAll">📬 Main Nhận Thư</button>
+      <button class="primary" id="btnAddAcc">+ Thêm Acc</button>
+      <button id="btnBulkImport">☰ Nhập Hàng Loạt</button>
+      <button id="btnClonePreset">⚙ Preset Clone</button>
+      <button id="btnProxyMgr">🌐 Proxy / IP</button>
+      <button id="btnSettings">🛠 Cài Đặt Android</button>
+      <button id="btnFreeRam">🧹 Dọn RAM</button>
+      <button id="btnUpdateApp">🔄 Cập nhật GitHub</button>
+      <button class="danger" id="btnExitApp">⏻ Thoát App</button>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <div class="stats-grid" id="statsGrid"></div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2>Nhóm IP / Proxy &amp; Hàng chờ (Giới hạn ≤ 8 acc / 1 IP)</h2>
+        <span class="muted">Mỗi slot chạy trên 1 tiến trình WebView riêng (:slot1..:slot8), cách ly Cookie/Storage/Proxy hoàn toàn.</span>
+      </div>
+      <div class="proxy-strip" id="proxyStrip"></div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2>Danh sách Tài Khoản (Main &amp; Clone)</h2>
+        <span class="muted" id="accCountHint"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Vai trò</th>
+              <th>Tài khoản / Nhân vật</th>
+              <th>IP / Proxy</th>
+              <th>Trạng thái</th>
+              <th>Bạc / KNB</th>
+              <th>Tiến độ Auto</th>
+              <th>Đã dồn</th>
+              <th>Heap</th>
+              <th>Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="accountsTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2>Nhật ký Hoạt Động &amp; Dồn Thư Trực Tiếp</h2>
+        <button class="sm" id="btnClearLogUi">Xóa hiển thị</button>
+      </div>
+      <div class="logs-box" id="logsBox"></div>
+    </div>
+  </div>
+
+  <!-- Account / Preset Dialog -->
+  <dialog id="dlgAccount">
+    <div class="dlg-head">
+      <h3 id="dlgAccTitle">Cấu hình Tài khoản</h3>
+      <button class="sm" onclick="document.getElementById('dlgAccount').close()">✕</button>
+    </div>
+    <div class="dlg-body" id="dlgAccBody"></div>
+    <div class="dlg-foot">
+      <button onclick="document.getElementById('dlgAccount').close()">Hủy</button>
+      <button class="info" id="btnSaveAutoAllTabs">💾 Lưu Auto cho TẤT CẢ Tab</button>
+      <button class="primary" id="btnSaveAccount">Lưu cấu hình</button>
+    </div>
+  </dialog>
+
+  <!-- Bulk Import Dialog -->
+  <dialog id="dlgBulk">
+    <div class="dlg-head">
+      <h3>Nhập hàng loạt tài khoản</h3>
+      <button class="sm" onclick="document.getElementById('dlgBulk').close()">✕</button>
+    </div>
+    <div class="dlg-body">
+      <p class="muted">Mỗi dòng 1 tài khoản: <code>user|pass</code> hoặc <code>user|pass|CLONE|direct|TenNV</code></p>
+      <div class="grid-2">
+        <div class="field">
+          <label>Vai trò mặc định</label>
+          <select id="bulkRole">
+            <option value="CLONE">CLONE (Cày dồn tài nguyên)</option>
+            <option value="MAIN">MAIN (Nick Chính nhận đồ)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Nhóm IP / Proxy mặc định</label>
+          <select id="bulkProxy"></select>
+        </div>
+      </div>
+      <div class="field">
+        <label>Danh sách tài khoản</label>
+        <textarea id="bulkText" rows="7" placeholder="clone01|matkhau123&#10;clone02|matkhau123"></textarea>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button onclick="document.getElementById('dlgBulk').close()">Hủy</button>
+      <button class="primary" id="btnRunBulk">Nhập ngay</button>
+    </div>
+  </dialog>
+
+  <!-- Proxy Manager Dialog -->
+  <dialog id="dlgProxy">
+    <div class="dlg-head">
+      <h3>Quản lý Proxy / Nhóm IP (Tối đa 8 acc/IP)</h3>
+      <button class="sm" onclick="document.getElementById('dlgProxy').close()">✕</button>
+    </div>
+    <div class="dlg-body">
+      <div id="proxyListEdit" style="margin-bottom:10px;"></div>
+      <hr class="sep" />
+      <h4 style="margin:0 0 8px 0;">Thêm Proxy mới</h4>
+      <div class="grid-2">
+        <div class="field"><label>Tên gợi nhớ</label><input type="text" id="pxName" placeholder="VD: Proxy VN #1" /></div>
+        <div class="field"><label>Chuỗi Proxy (http://user:pass@ip:port, socks5://ip:port, ip:port:user:pass)</label><input type="text" id="pxRaw" placeholder="103.1.2.3:8080:user:pass" /></div>
+        <div class="field"><label>Giới hạn acc/IP (1-8)</label><input type="number" id="pxMax" value="8" min="1" max="8" /></div>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button onclick="document.getElementById('dlgProxy').close()">Đóng</button>
+      <button class="primary" id="btnAddProxy">+ Thêm Proxy</button>
+    </div>
+  </dialog>
+
+  <!-- Android Settings Dialog -->
+  <dialog id="dlgSettings">
+    <div class="dlg-head">
+      <h3>Cài đặt Tối ưu Android &amp; Hàng chờ</h3>
+      <button class="sm" onclick="document.getElementById('dlgSettings').close()">✕</button>
+    </div>
+    <div class="dlg-body">
+      <div class="grid-2">
+        <div class="field"><label>Link Game</label><input type="text" id="setUrl" /></div>
+        <div class="field"><label>Số tab chạy đồng thời tối đa (RAM 6-8GB khuyên dùng 3-4; Max 8/IP)</label><input type="number" id="setMaxTabs" min="0" max="16" /></div>
+        <div class="field"><label>Nhịp Render chạy ngầm (ms, 130ms ~ 7.7 FPS, luôn tốc độ 1.0x)</label><input type="number" id="setFps" min="50" max="500" /></div>
+        <div class="field"><label>Độ trễ mở tab nối tiếp (ms)</label><input type="number" id="setStagger" min="1000" max="30000" /></div>
+        <div class="field"><label>Tự làm mới RAM sau (phút)</label><input type="number" id="setReload" min="30" max="1440" /></div>
+        <div class="field"><label>Thời lượng mỗi Ca cố định (phút)</label><input type="number" id="setShiftMin" min="10" max="720" /></div>
+        <div class="field"><label>Chế độ Điều phối Hàng chờ</label>
+          <select id="setSchedulerMode">
+            <option value="DYNAMIC_QUEUE">Cuốn chiếu từng acc xong là out</option>
+            <option value="FIXED_SHIFT">Xoay ca cứng theo phút</option>
+          </select>
+        </div>
+        <div class="field"><label>Giới hạn phút tối đa/acc khi Farm Gọn (15-720)</label><input type="number" id="setMaxAccMin" min="15" max="720" /></div>
+        <div class="field"><label>Chế độ đánh Boss Hoàng Kim</label>
+          <select id="setBossHkMode">
+            <option value="AUTO">Tự động (1 IP: Tiếp sức / Nhiều Proxy: Bung full)</option>
+            <option value="RELAY_WAVE">Phương án A: Tiếp sức 2 đợt (1 IP)</option>
+            <option value="ALL_GROUPS_BURST">Phương án B: Bung song song mọi nhóm IP</option>
+          </select>
+        </div>
+        <div class="field"><label>Vào chờ Boss HK trước (phút, 1-10)</label><input type="number" id="setBossHkPrep" min="1" max="10" /></div>
+        <div class="field"><label>Tối đa phút/đợt tiếp sức Boss HK (2-20)</label><input type="number" id="setBossHkMaxFight" min="2" max="20" /></div>
+        <div class="field"><label>Số tab tối đa khi bung Boss HK đa Proxy (2-16)</label><input type="number" id="setBossHkBurstTabs" min="2" max="16" /></div>
+      </div>
+      <div class="checks">
+        <label class="chk"><input type="checkbox" id="setLowRam" /> Chế độ Siêu tiết kiệm RAM Android</label>
+        <label class="chk"><input type="checkbox" id="setBlockAssets" /> Chặn Ảnh &amp; Âm thanh tiết kiệm RAM</label>
+        <label class="chk"><input type="checkbox" id="setLightCanvas" /> Giảm hiệu ứng Canvas (Ultra-light)</label>
+        <label class="chk"><input type="checkbox" id="setShiftOn" /> Bật tự Xoay ca khi &gt; 8 acc/IP</label>
+        <label class="chk"><input type="checkbox" id="setShiftEarly" /> Đổi ca sớm khi xong Dã Tẩu</label>
+        <label class="chk"><input type="checkbox" id="setMainYield" /> Tài khoản Main tự out nhường slot khi xong</label>
+        <label class="chk"><input type="checkbox" id="setBossHkOn" /> Tự động ưu tiên Boss Hoàng Kim (12:00, 15:30, 19:30, 22:00)</label>
+      </div>
+      <hr class="sep" />
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:var(--panel-2);padding:10px 12px;border-radius:8px;border:1px solid var(--border);">
+        <div>
+          <div style="font-weight:700;">Giữ chạy nền 24/7 trên Android</div>
+          <div class="muted" id="batteryStatusText">Cho phép app bỏ qua tối ưu hóa pin để không bị tắt khi khóa màn hình.</div>
+        </div>
+        <button type="button" class="info" id="btnBatteryOpt">🔋 Cấp quyền chạy nền</button>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button onclick="document.getElementById('dlgSettings').close()">Hủy</button>
+      <button class="primary" id="btnSaveSettings">Lưu cài đặt</button>
+    </div>
+  </dialog>
+
+  <div id="updateOverlay" style="display:none;position:fixed;inset:0;background:rgba(11,16,27,0.9);z-index:9999;align-items:center;justify-content:center;flex-direction:column;gap:12px;text-align:center;padding:24px;">
+    <div style="font-size:18px;font-weight:700;color:var(--accent);">🔄 Đang xử lý...</div>
+    <div id="updateOverlayMsg" class="muted" style="font-size:13px;max-width:420px;">Vui lòng đợi giây lát...</div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

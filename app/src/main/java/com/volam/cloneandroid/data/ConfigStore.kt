@@ -1,0 +1,298 @@
+package com.volam.cloneandroid.data
+
+import com.volam.cloneandroid.core.normalizeSlotId
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.time.Instant
+
+class ConfigStore(private val dataDir: File) {
+    private val lock = Any()
+    private val dbFile = File(dataDir, "db.json")
+    val sessionsDir = File(dataDir, "sessions")
+
+    private var settings: AppSettings = AppSettings()
+    private val proxyGroups: MutableList<ProxyGroup> = mutableListOf(ProxyGroup.defaultDirect())
+    private val accounts: MutableList<AccountRecord> = mutableListOf()
+
+    fun ensureDirs() {
+        if (!dataDir.exists()) dataDir.mkdirs()
+        if (!sessionsDir.exists()) sessionsDir.mkdirs()
+    }
+
+    fun load() = synchronized(lock) {
+        ensureDirs()
+        if (!dbFile.exists()) {
+            saveLocked()
+            return@synchronized
+        }
+        try {
+            val parsed = JSONObject(dbFile.readText(Charsets.UTF_8))
+            settings = AppSettings.fromJson(parsed.optJSONObject("settings"))
+
+            val pgArr = parsed.optJSONArray("proxyGroups")
+            val loadedGroups = mutableListOf<ProxyGroup>()
+            if (pgArr != null) {
+                for (i in 0 until pgArr.length()) {
+                    pgArr.optJSONObject(i)?.let { loadedGroups.add(ProxyGroup.fromJson(it)) }
+                }
+            }
+            if (loadedGroups.none { it.id == "direct" }) {
+                loadedGroups.add(0, ProxyGroup.defaultDirect())
+            }
+            proxyGroups.clear()
+            proxyGroups.addAll(loadedGroups)
+
+            val accArr = parsed.optJSONArray("accounts")
+            accounts.clear()
+            if (accArr != null) {
+                for (i in 0 until accArr.length()) {
+                    accArr.optJSONObject(i)?.let { accounts.add(AccountRecord.fromJson(it)) }
+                }
+            }
+        } catch (_: Exception) {
+            saveLocked()
+        }
+    }
+
+    private fun saveLocked() {
+        ensureDirs()
+        val root = JSONObject().apply {
+            put("version", 1)
+            put("settings", settings.toJson())
+            put("proxyGroups", JSONArray().apply { proxyGroups.forEach { put(it.toJson()) } })
+            put("accounts", JSONArray().apply { accounts.forEach { put(it.toJson(maskPassword = false)) } })
+        }
+        val tmp = File(dataDir, "db.json.tmp")
+        tmp.writeText(root.toString(2), Charsets.UTF_8)
+        if (!tmp.renameTo(dbFile)) {
+            dbFile.writeText(root.toString(2), Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    fun getSettings(): AppSettings = synchronized(lock) { settings }
+
+    fun updateSettings(patch: JSONObject): AppSettings = synchronized(lock) {
+        settings = settings.mergePatch(patch)
+        saveLocked()
+        settings
+    }
+
+    fun listProxyGroups(): List<ProxyGroup> = synchronized(lock) { proxyGroups.toList() }
+
+    fun upsertProxyGroup(input: JSONObject): ProxyGroup = synchronized(lock) {
+        val rawId = input.optString("id", "").trim()
+        val id = rawId.ifBlank { java.util.UUID.randomUUID().toString() }
+        val isDirect = id == "direct"
+        val parsed = if (isDirect) {
+            ParsedProxy("", "", "")
+        } else {
+            val rawPx = input.optString("proxyUrl", "").ifBlank { input.optString("rawProxy", "") }
+            parseProxyInput(rawPx)
+        }
+        val maxOnline = input.optInt("maxOnline", MAX_ACCOUNTS_PER_IP).coerceIn(1, MAX_ACCOUNTS_PER_IP)
+        val record = ProxyGroup(
+            id = id,
+            name = input.optString("name", if (isDirect) "IP Gốc (WiFi / 4G)" else parsed.proxyUrl.ifBlank { id }).trim(),
+            proxyUrl = parsed.proxyUrl,
+            username = if (input.has("username")) input.optString("username", "").trim() else parsed.username,
+            password = if (input.has("password")) input.optString("password", "") else parsed.password,
+            maxOnline = maxOnline,
+            notes = input.optString("notes", "").trim()
+        )
+        val idx = proxyGroups.indexOfFirst { it.id == id }
+        if (idx >= 0) proxyGroups[idx] = record else proxyGroups.add(record)
+        saveLocked()
+        record
+    }
+
+    fun deleteProxyGroup(id: String) = synchronized(lock) {
+        if (id == "direct") throw IllegalArgumentException("Không thể xóa nhóm IP Gốc (direct)")
+        proxyGroups.removeAll { it.id == id }
+        for (i in accounts.indices) {
+            if (accounts[i].proxyGroupId == id) {
+                accounts[i] = accounts[i].copy(proxyGroupId = "direct")
+            }
+        }
+        saveLocked()
+    }
+
+    fun listAccounts(): List<AccountRecord> = synchronized(lock) { accounts.toList() }
+
+    fun getAccount(id: String): AccountRecord? = synchronized(lock) { accounts.find { it.id == id } }
+
+    fun upsertAccount(input: JSONObject): AccountRecord = synchronized(lock) {
+        val reqId = input.optString("id", "").trim()
+        val existingIdx = if (reqId.isNotEmpty()) accounts.indexOfFirst { it.id == reqId } else -1
+        val existing = if (existingIdx >= 0) accounts[existingIdx] else null
+
+        val patched = JSONObject(input.toString())
+        if (existing != null) {
+            val pw = patched.optString("password", "")
+            if (pw.isEmpty() || pw == "••••••") {
+                patched.put("password", existing.password)
+            }
+        }
+        val acc = AccountRecord.fromJson(patched, existing)
+        if (acc.username.isBlank()) throw IllegalArgumentException("Tên tài khoản không được để trống")
+
+        if (existingIdx >= 0) {
+            accounts[existingIdx] = acc
+        } else {
+            if (accounts.any { it.username.equals(acc.username, ignoreCase = true) }) {
+                throw IllegalArgumentException("Tài khoản \"${acc.username}\" đã tồn tại")
+            }
+            accounts.add(acc)
+        }
+        saveLocked()
+        acc
+    }
+
+    fun bulkImportAccounts(
+        text: String,
+        defaultRole: String = "CLONE",
+        defaultProxyGroupId: String = "direct",
+        defaultMainAccountId: String = ""
+    ): Pair<List<AccountRecord>, List<String>> = synchronized(lock) {
+        val parsed = parseBulkAccounts(text, defaultRole, defaultProxyGroupId, defaultMainAccountId)
+        val added = ArrayList<AccountRecord>()
+        val skipped = ArrayList<String>()
+        for (acc in parsed) {
+            if (accounts.any { it.username.equals(acc.username, ignoreCase = true) }) {
+                skipped.add(acc.username)
+                continue
+            }
+            val validProxy = if (proxyGroups.any { it.id == acc.proxyGroupId }) acc.proxyGroupId else "direct"
+            val fixed = if (validProxy != acc.proxyGroupId) acc.copy(proxyGroupId = validProxy) else acc
+            accounts.add(fixed)
+            added.add(fixed)
+        }
+        if (added.isNotEmpty()) saveLocked()
+        added to skipped
+    }
+
+    fun deleteAccount(id: String) = synchronized(lock) {
+        accounts.removeAll { it.id == id }
+        val snap = sessionFile(id)
+        if (snap.exists()) snap.delete()
+        saveLocked()
+    }
+
+    fun applyPreset(
+        autoPatch: JSONObject?,
+        transferPatch: JSONObject? = null,
+        accountIds: List<String>? = null,
+        scope: String = "CLONE"
+    ): Int = synchronized(lock) {
+        val applyAll = scope.equals("ALL", ignoreCase = true)
+        var count = 0
+        for (i in accounts.indices) {
+            val acc = accounts[i]
+            val match = when {
+                applyAll -> true
+                !accountIds.isNullOrEmpty() -> accountIds.contains(acc.id)
+                else -> acc.role == "CLONE"
+            }
+            if (!match) continue
+            val nextAuto = if (autoPatch != null) acc.autoConfig.mergePatch(autoPatch) else acc.autoConfig
+            val nextTr = if (transferPatch != null && (!applyAll || acc.role == "CLONE")) {
+                acc.transferConfig.mergePatch(transferPatch)
+            } else acc.transferConfig
+            accounts[i] = acc.copy(autoConfig = nextAuto, transferConfig = nextTr)
+            count++
+        }
+        if (count > 0) saveLocked()
+        count
+    }
+
+    fun applyAutoToAllAccounts(autoPatch: JSONObject): Int =
+        applyPreset(autoPatch = autoPatch, transferPatch = null, scope = "ALL")
+
+    fun recordTransferStats(accId: String, gold: Long = 0L, knb: Long = 0L, items: Int = 0) = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized
+        val acc = accounts[idx]
+        val st = acc.stats
+        accounts[idx] = acc.copy(
+            stats = st.copy(
+                totalGoldSent = st.totalGoldSent + gold.coerceAtLeast(0L),
+                totalKnbSent = st.totalKnbSent + knb.coerceAtLeast(0L),
+                totalItemsSent = st.totalItemsSent + items.coerceAtLeast(0),
+                totalTransfers = st.totalTransfers + 1,
+                lastTransferAt = Instant.now().toString()
+            )
+        )
+        saveLocked()
+    }
+
+    fun resetAllTransferStats(): Int = synchronized(lock) {
+        for (i in accounts.indices) {
+            accounts[i] = accounts[i].copy(stats = AccountStats())
+        }
+        saveLocked()
+        accounts.size
+    }
+
+    fun markAccountFarmDone(accId: String, vnDate: String): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized false
+        val acc = accounts[idx]
+        if (acc.dailyProgress.farmDoneDate == vnDate) return@synchronized true
+        accounts[idx] = acc.copy(dailyProgress = acc.dailyProgress.copy(farmDoneDate = vnDate))
+        saveLocked()
+        true
+    }
+
+    fun markAccountBossSlotDone(accId: String, slotId: String, vnDate: String): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0 || slotId.isBlank()) return@synchronized false
+        val normSlot = normalizeSlotId(slotId)
+        val acc = accounts[idx]
+        val cur = acc.dailyProgress
+        val baseSlots = if (cur.bossHkKillsDate == vnDate) cur.bossHkSlotsDone else emptyList()
+        if (baseSlots.contains(normSlot)) return@synchronized true
+        val updatedSlots = baseSlots + normSlot
+        accounts[idx] = acc.copy(
+            dailyProgress = cur.copy(
+                bossHkSlotsDone = updatedSlots,
+                bossHkKillsDate = vnDate,
+                bossHkKillsToday = updatedSlots.size
+            )
+        )
+        saveLocked()
+        true
+    }
+
+    fun resetDailyProgress(accId: String? = null): Int = synchronized(lock) {
+        var count = 0
+        for (i in accounts.indices) {
+            if (accId != null && accounts[i].id != accId) continue
+            accounts[i] = accounts[i].copy(dailyProgress = DailyProgress())
+            count++
+        }
+        if (count > 0) saveLocked()
+        count
+    }
+
+    private fun sessionFile(accId: String): File {
+        val safe = accId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        return File(sessionsDir, "$safe.json")
+    }
+
+    fun loadSessionSnapshot(accId: String): JSONObject? = synchronized(lock) {
+        val f = sessionFile(accId)
+        if (!f.exists()) return@synchronized null
+        try {
+            JSONObject(f.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveSessionSnapshot(accId: String, snapshot: JSONObject?) = synchronized(lock) {
+        if (snapshot == null) return@synchronized
+        ensureDirs()
+        sessionFile(accId).writeText(snapshot.toString(), Charsets.UTF_8)
+    }
+}

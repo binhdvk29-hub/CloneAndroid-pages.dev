@@ -1,0 +1,1485 @@
+package com.volam.cloneandroid.core
+
+import android.app.ActivityManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.ServiceConnection
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.volam.cloneandroid.BuildConfig
+import com.volam.cloneandroid.data.AccountRecord
+import com.volam.cloneandroid.data.AutoConfig
+import com.volam.cloneandroid.data.ConfigStore
+import com.volam.cloneandroid.data.LogEntry
+import com.volam.cloneandroid.data.MAX_ACCOUNTS_PER_IP
+import com.volam.cloneandroid.data.WorkerRuntimeState
+import com.volam.cloneandroid.data.normNoAccent
+import com.volam.cloneandroid.server.LocalDashboardServer
+import com.volam.cloneandroid.ui.InspectActivity
+import com.volam.cloneandroid.ui.MainActivity
+import com.volam.cloneandroid.worker.SlotProtocol
+import com.volam.cloneandroid.worker.slotServiceClassForIndex
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.lang.ref.WeakReference
+import java.text.Normalizer
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+class CoordinatorService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "clone_android_bg"
+        const val NOTIF_ID = 1001
+        const val ACTION_EXIT_UI = "com.volam.cloneandroid.ACTION_EXIT_UI"
+
+        @Volatile
+        var instance: CoordinatorService? = null
+            private set
+    }
+
+    private data class SlotConn(
+        val slotIndex: Int,
+        var serviceMessenger: Messenger? = null,
+        var connection: ServiceConnection? = null,
+        var boundAccountId: String? = null,
+        var bindReadyDeferred: CompletableDeferred<Messenger>? = null
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    lateinit var store: ConfigStore
+        private set
+    lateinit var updater: GitHubUpdater
+        private set
+    private var server: LocalDashboardServer? = null
+
+    private val workers = ConcurrentHashMap<String, WorkerRuntimeState>()
+    private val slotConns = ConcurrentHashMap<Int, SlotConn>()
+    private val pendingReplies = ConcurrentHashMap<String, CompletableDeferred<Bundle>>()
+    private val shiftState = ConcurrentHashMap<String, Pair<Int, Long>>()
+    private val logs = CopyOnWriteArrayList<LogEntry>()
+    private val listeners = CopyOnWriteArrayList<(String, JSONObject) -> Unit>()
+
+    @Volatile
+    var schedulerRunning: Boolean = false
+        private set
+
+    @Volatile
+    private var pendingMainMailSweep: Boolean = false
+
+    @Volatile
+    private var lastBossSlotId: String = ""
+
+    @Volatile
+    private var lastBossMode: String = ""
+
+    @Volatile
+    private var watchdogBusy: Boolean = false
+
+    @Volatile
+    private var launchGen: Int = 0
+
+    @Volatile
+    private var tabCounter: Int = 0
+
+    @Volatile
+    private var lastStaggerAt: Long = 0L
+    private val staggerMutex = Any()
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var lastNotifUpdateAt: Long = 0L
+
+    private class IncomingHandler(service: CoordinatorService) : Handler(Looper.getMainLooper()) {
+        private val ref = WeakReference(service)
+        override fun handleMessage(msg: Message) {
+            ref.get()?.handleWorkerEvent(msg)
+        }
+    }
+
+    private val serviceMessenger = Messenger(IncomingHandler(this))
+
+    private val schedulerRunnable = object : Runnable {
+        override fun run() {
+            val self = this
+            scope.launch {
+                try {
+                    runWatchdogCycle()
+                } finally {
+                    mainHandler.postDelayed(self, 2500L)
+                }
+            }
+        }
+    }
+
+    private val inspectClosedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != InspectActivity.ACTION_INSPECT_CLOSED) return
+            val accId = intent.getStringExtra(InspectActivity.EXTRA_ACCOUNT_ID) ?: return
+            val localJson = intent.getStringExtra(InspectActivity.EXTRA_UPDATED_LOCAL_JSON)
+            val wasRunning = intent.getBooleanExtra(InspectActivity.EXTRA_WAS_RUNNING, false)
+            onInspectClosed(accId, localJson, wasRunning)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+
+        ContextCompat.registerReceiver(
+            this,
+            inspectClosedReceiver,
+            IntentFilter(InspectActivity.ACTION_INSPECT_CLOSED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
+        val dataDir = File(filesDir, "data")
+        store = ConfigStore(dataDir)
+        store.load()
+
+        updater = GitHubUpdater(
+            context = applicationContext,
+            repoGetter = { store.getSettings().githubRepo },
+            branchGetter = { store.getSettings().githubBranch }
+        )
+
+        createNotificationChannel()
+        startForeground(NOTIF_ID, buildNotification("Sẵn sàng • Đang chờ lệnh"))
+
+        val listenPort = store.getSettings().port
+        server = LocalDashboardServer(applicationContext, this, listenPort).also {
+            it.start()
+        }
+
+        mainHandler.postDelayed(schedulerRunnable, 2500L)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    fun addEventListener(cb: (String, JSONObject) -> Unit): () -> Unit {
+        listeners.add(cb)
+        return { listeners.remove(cb) }
+    }
+
+    private fun emitEvent(event: String, payload: JSONObject) {
+        for (cb in listeners) {
+            try {
+                cb(event, payload)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun emitState() {
+        emitEvent("state", getDashboardSnapshot())
+        val now = System.currentTimeMillis()
+        if (now - lastNotifUpdateAt >= 4000L) {
+            lastNotifUpdateAt = now
+            updateNotification()
+        }
+    }
+
+    fun logMsg(accountId: String?, message: String, level: String = "info") {
+        val acc = accountId?.let { store.getAccount(it) }
+        val tag = acc?.let { it.charName.ifBlank { it.username } } ?: "HỆ THỐNG"
+        val entry = LogEntry(
+            id = "${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(4)}",
+            at = Instant.now().toString(),
+            accountId = accountId,
+            tag = tag,
+            level = level,
+            message = message
+        )
+        logs.add(entry)
+        while (logs.size > 250) {
+            try {
+                logs.removeAt(0)
+            } catch (_: Exception) {
+                break
+            }
+        }
+        emitEvent("log", entry.toJson())
+    }
+
+    private fun runtimeFor(accountId: String): WorkerRuntimeState =
+        workers.computeIfAbsent(accountId) { WorkerRuntimeState(accountId = it) }
+
+    fun getRunningAccountsList(): List<AccountRecord> {
+        val activeStatuses = setOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING", "PAUSED_VISIBLE")
+        return store.listAccounts().filter { acc ->
+            workers[acc.id]?.status in activeStatuses
+        }
+    }
+
+    private fun getPausedIdsSet(): Set<String> =
+        workers.values.filter { it.status == "PAUSED_VISIBLE" }.map { it.accountId }.toSet()
+
+    private fun acquireWakeLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CloneAndroid::WakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire(12 * 3600_000L)
+                }
+            } else if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(12 * 3600_000L)
+            }
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                wifiLock = wm.createWifiLock(mode, "CloneAndroid::WifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } else if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseWakeLocks() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Throwable) {}
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Throwable) {}
+    }
+
+    private suspend fun bindSlotMessenger(slotIndex: Int): Messenger {
+        val sc = slotConns.computeIfAbsent(slotIndex) { SlotConn(it) }
+        sc.serviceMessenger?.let { if (it.binder.isBinderAlive) return it }
+
+        val existingDef = sc.bindReadyDeferred
+        if (existingDef != null && !existingDef.isCompleted) {
+            return withTimeoutOrNull(12_000L) { existingDef.await() }
+                ?: throw IllegalStateException("Timeout chờ kết nối tiến trình slot $slotIndex")
+        }
+
+        val def = CompletableDeferred<Messenger>()
+        sc.bindReadyDeferred = def
+
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val m = Messenger(service)
+                sc.serviceMessenger = m
+                try {
+                    val reg = Message.obtain(null, SlotProtocol.CMD_REGISTER_CLIENT)
+                    reg.replyTo = serviceMessenger
+                    m.send(reg)
+                } catch (_: Throwable) {}
+                def.complete(m)
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                sc.serviceMessenger = null
+                val lostAccId = sc.boundAccountId
+                sc.boundAccountId = null
+                if (!lostAccId.isNullOrEmpty()) {
+                    val rt = workers[lostAccId]
+                    if (rt != null && rt.status !in listOf("STOPPED", "PAUSED_VISIBLE")) {
+                        rt.status = "ERROR"
+                        rt.error = "Tiến trình slot $slotIndex đã bị ngắt"
+                        rt.slotIndex = 0
+                        emitState()
+                    }
+                }
+            }
+        }
+        sc.connection = conn
+        val intent = Intent(this, slotServiceClassForIndex(slotIndex))
+        val ok = bindService(intent, conn, Context.BIND_AUTO_CREATE)
+        if (!ok) {
+            sc.bindReadyDeferred = null
+            throw IllegalStateException("Không thể khởi tạo dịch vụ WebView :slot$slotIndex")
+        }
+
+        return withTimeoutOrNull(12_000L) { def.await() }
+            ?: throw IllegalStateException("Không phản hồi từ tiến trình :slot$slotIndex")
+    }
+
+    private fun allocateFreeSlot(): Int {
+        val used = slotConns.values.mapNotNull { sc ->
+            if (!sc.boundAccountId.isNullOrEmpty()) sc.slotIndex else null
+        }.toSet()
+        for (i in 1..MAX_ACCOUNTS_PER_IP) {
+            if (!used.contains(i)) return i
+        }
+        throw IllegalStateException("Tất cả $MAX_ACCOUNTS_PER_IP slot WebView đều đang bận.")
+    }
+
+    private fun handleWorkerEvent(msg: Message) {
+        val b = msg.data
+        when (msg.what) {
+            SlotProtocol.EVT_STATUS -> {
+                val accId = b.getString(SlotProtocol.KEY_ACCOUNT_ID, "")
+                val rt = workers[accId] ?: return
+                if (rt.status in listOf("STOPPED", "PAUSED_VISIBLE")) return
+                rt.lastSeenAt = System.currentTimeMillis()
+                val newStatus = b.getString(SlotProtocol.KEY_STATUS, rt.status)
+                if (rt.status != "TRANSFERRING") {
+                    rt.status = newStatus
+                }
+                rt.phase = b.getString(SlotProtocol.KEY_PHASE, rt.phase)
+                val err = b.getString(SlotProtocol.KEY_ERROR, "")
+                if (newStatus == "RUNNING") rt.error = "" else if (err.isNotEmpty()) rt.error = err
+                val ch = b.getString(SlotProtocol.KEY_CHAR_NAME, "")
+                if (ch.isNotEmpty()) onCharNameDetected(accId, ch)
+                val gold = b.getLong(SlotProtocol.KEY_GOLD, 0L)
+                if (gold > 0L) rt.gold = gold
+                val knb = b.getLong(SlotProtocol.KEY_KNB, 0L)
+                if (knb >= 0L) rt.knb = knb
+                val map = b.getString(SlotProtocol.KEY_MAP_NAME, "")
+                if (map.isNotEmpty()) rt.mapName = map
+                val act = b.getString(SlotProtocol.KEY_ACTION_STATUS, "")
+                if (newStatus != "RUNNING" && act.isNotEmpty()) rt.actionStatus = act
+                rt.heapMb = b.getDouble(SlotProtocol.KEY_HEAP_MB, rt.heapMb)
+                rt.autoInstalled = b.getBoolean(SlotProtocol.KEY_AUTO_INSTALLED, rt.autoInstalled)
+                emitState()
+            }
+
+            SlotProtocol.EVT_BRIDGE_MSG -> {
+                val accId = b.getString(SlotProtocol.KEY_ACCOUNT_ID, "")
+                val raw = b.getString(SlotProtocol.KEY_PAYLOAD, "")
+                handlePageBridge(accId, raw)
+            }
+
+            SlotProtocol.EVT_SNAPSHOT -> {
+                val accId = b.getString(SlotProtocol.KEY_ACCOUNT_ID, "")
+                val snapStr = b.getString(SlotProtocol.KEY_SNAPSHOT, "")
+                if (accId.isNotEmpty() && snapStr.isNotEmpty()) {
+                    try {
+                        store.saveSessionSnapshot(accId, JSONObject(snapStr))
+                    } catch (_: Exception) {}
+                }
+            }
+
+            SlotProtocol.EVT_TRANSFER_RESULT,
+            SlotProtocol.EVT_CLAIM_RESULT,
+            SlotProtocol.EVT_SCAN_NAME_RESULT,
+            SlotProtocol.EVT_INSPECT_SESSION,
+            SlotProtocol.EVT_STOPPED -> {
+                val reqId = b.getString(SlotProtocol.KEY_REQUEST_ID, "")
+                if (reqId.isNotEmpty()) {
+                    pendingReplies.remove(reqId)?.complete(b)
+                }
+            }
+        }
+    }
+
+    private fun handlePageBridge(accountId: String, rawPayload: String) {
+        val msg = try {
+            JSONObject(rawPayload)
+        } catch (_: Exception) {
+            return
+        }
+        val rt = runtimeFor(accountId)
+        rt.lastSeenAt = System.currentTimeMillis()
+        when (msg.optString("type")) {
+            "gameLog" -> logMsg(accountId, msg.optString("data", ""))
+            "charName" -> onCharNameDetected(accountId, msg.optString("data", ""))
+            "gameState" -> {
+                val d = msg.optJSONObject("data") ?: return
+                if (d.has("luong") && !d.isNull("luong")) {
+                    val g = d.optLong("luong", 0L)
+                    if (g > 0L) rt.gold = g
+                }
+                if (d.has("knb") && !d.isNull("knb")) {
+                    val k = d.optLong("knb", -1L)
+                    if (k >= 0L) rt.knb = k
+                }
+                val ten = d.optString("ten", "")
+                if (ten.isNotEmpty()) onCharNameDetected(accountId, ten)
+            }
+            "telemetry" -> {
+                val d = msg.optJSONObject("data") ?: return
+                rt.telemetry = d
+                val act = d.optString("actionStatus", "")
+                if (act.isNotEmpty()) rt.actionStatus = act
+                if (d.optInt("dhbDone", 0) >= 1 && rt.dhbDoneSeenAt == 0L) {
+                    rt.dhbDoneSeenAt = System.currentTimeMillis()
+                }
+                val cleared = d.optString("bossHkClearedSlot", "")
+                if (cleared.isNotEmpty()) {
+                    val vnDate = getVnClock().vnDate
+                    store.markAccountBossSlotDone(accountId, cleared, vnDate)
+                }
+            }
+        }
+        emitState()
+    }
+
+    private fun onCharNameDetected(accountId: String, rawName: String): Boolean {
+        val name = rawName.trim()
+        if (name.isEmpty() || name.equals("võ lâm idle", ignoreCase = true)) return false
+        val acc = store.getAccount(accountId) ?: return false
+        val rt = runtimeFor(accountId)
+        val isNew = acc.charName != name
+        rt.charName = name
+        if (isNew) {
+            store.upsertAccount(JSONObject().apply {
+                put("id", acc.id)
+                put("charName", name)
+            })
+        }
+        if (acc.role == "MAIN") {
+            syncMainCharNameToClones(acc.id, name, isNew)
+        }
+        emitState()
+        return true
+    }
+
+    fun syncMainCharNameToClones(mainAccId: String, charName: String, forceLog: Boolean = false): Int {
+        val name = charName.trim()
+        if (name.isEmpty() || name.equals("võ lâm idle", ignoreCase = true)) return 0
+        val accounts = store.listAccounts()
+        val firstMain = accounts.find { it.role == "MAIN" }
+        val isPrimaryMain = firstMain?.id == mainAccId
+        var syncedCount = 0
+        for (acc in accounts) {
+            if (acc.role != "CLONE") continue
+            val linked = acc.mainAccountId == mainAccId || (isPrimaryMain && acc.mainAccountId.isEmpty())
+            if (!linked) continue
+            if (acc.transferConfig.targetMainCharName != name) {
+                store.upsertAccount(JSONObject().apply {
+                    put("id", acc.id)
+                    put("transferConfig", acc.transferConfig.copy(targetMainCharName = name).toJson())
+                })
+                syncedCount++
+            }
+        }
+        if (forceLog || syncedCount > 0) {
+            val extra = if (syncedCount > 0) " — tự đồng bộ dồn Thư cho $syncedCount Clone" else ""
+            logMsg(mainAccId, "👑 Đã xác định tên Nick Chính (Main): [$name]$extra", "success")
+            emitState()
+        }
+        return syncedCount
+    }
+
+    private fun normNameKey(s: String): String =
+        Normalizer.normalize(s.trim(), Normalizer.Form.NFD)
+            .replace(Regex("[\\u0300-\\u036f]"), "")
+            .replace('đ', 'd')
+            .replace('Đ', 'd')
+            .lowercase()
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun resolveTargetMainCharName(acc: AccountRecord): String {
+        if (acc.role == "MAIN") {
+            val target = acc.transferConfig.targetMainCharName.trim()
+            if (target.isEmpty()) return ""
+            val selfName = acc.charName.ifBlank { workers[acc.id]?.charName ?: "" }
+            if (selfName.isNotEmpty() && normNameKey(target) == normNameKey(selfName)) return ""
+            return target
+        }
+        if (acc.transferConfig.targetMainCharName.isNotEmpty()) {
+            return acc.transferConfig.targetMainCharName
+        }
+        val accounts = store.listAccounts()
+        if (acc.mainAccountId.isNotEmpty()) {
+            val m = accounts.find { it.id == acc.mainAccountId }
+            if (m != null) return m.charName.ifBlank { workers[m.id]?.charName ?: "" }
+        }
+        val firstMain = accounts.find { it.role == "MAIN" }
+        if (firstMain != null) return firstMain.charName.ifBlank { workers[firstMain.id]?.charName ?: "" }
+        return ""
+    }
+
+    fun startAccount(
+        accountId: String,
+        bypassStagger: Boolean = false,
+        maxTabsOverride: Int? = null,
+        mailSweepOnly: Boolean = false
+    ) {
+        val acc = store.getAccount(accountId) ?: throw IllegalArgumentException("Không tìm thấy tài khoản")
+        val rt = runtimeFor(accountId)
+        if (rt.status in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING")) return
+
+        val settings = store.getSettings()
+        val guard = canStartAccountOnIp(acc, getRunningAccountsList(), store.listProxyGroups(), settings)
+        if (!guard.allowed) {
+            rt.status = "ERROR"
+            rt.error = guard.reason
+            logMsg(accountId, guard.reason, "warn")
+            emitState()
+            throw IllegalStateException(guard.reason)
+        }
+
+        val maxTabs = maxTabsOverride ?: settings.maxConcurrentTabs
+        if (maxTabs > 0) {
+            val activeOthers = getRunningAccountsList().count { it.id != accountId }
+            if (activeOthers >= maxTabs) {
+                val msg = "Đã đạt giới hạn tiết kiệm RAM ($maxTabs tab đồng thời). Tăng trong Cài Đặt Android nếu muốn."
+                rt.status = "ERROR"
+                rt.error = msg
+                logMsg(accountId, msg, "warn")
+                emitState()
+                throw IllegalStateException(msg)
+            }
+        }
+
+        acquireWakeLocks()
+        val globalGen = launchGen
+        val accGen = rt.launchGen + 1
+        rt.launchGen = accGen
+        rt.status = "STARTING"
+        rt.phase = "QUEUED"
+        rt.error = ""
+        rt.finishingOut = false
+        rt.mailSweepOnly = mailSweepOnly
+        rt.dhbDoneSeenAt = 0L
+        rt.bossSlotStartedAt = 0L
+        rt.bossSlotTrackedId = ""
+        emitState()
+
+        scope.launch {
+            if (!bypassStagger) {
+                val waitMs: Long
+                val delayStep = settings.staggerLoginMs.toLong().coerceAtLeast(1000L)
+                synchronized(staggerMutex) {
+                    val now = System.currentTimeMillis()
+                    val scheduled = maxOf(now, lastStaggerAt + delayStep)
+                    waitMs = (scheduled - now).coerceAtLeast(0L)
+                    lastStaggerAt = scheduled
+                }
+                if (waitMs > 0L) delay(waitMs)
+            }
+
+            if (launchGen != globalGen || rt.launchGen != accGen || rt.status != "STARTING") {
+                return@launch
+            }
+
+            val freshAcc = store.getAccount(accountId) ?: return@launch
+            val freshSettings = store.getSettings()
+            val reGuard = canStartAccountOnIp(
+                freshAcc,
+                getRunningAccountsList().filter { it.id != accountId },
+                store.listProxyGroups(),
+                freshSettings
+            )
+            if (!reGuard.allowed || (maxTabs > 0 && getRunningAccountsList().count { it.id != accountId } >= maxTabs)) {
+                rt.status = "STOPPED"
+                rt.phase = "OFFLINE"
+                emitState()
+                return@launch
+            }
+
+            val slotIdx = try {
+                if (rt.slotIndex in 1..MAX_ACCOUNTS_PER_IP) rt.slotIndex else allocateFreeSlot()
+            } catch (err: Exception) {
+                rt.status = "ERROR"
+                rt.error = err.message ?: "Hết slot"
+                emitState()
+                return@launch
+            }
+
+            rt.slotIndex = slotIdx
+            rt.phase = "LAUNCHING_SLOT"
+            rt.startedAt = System.currentTimeMillis()
+            rt.autoInstalled = false
+            slotConns.computeIfAbsent(slotIdx) { SlotConn(it) }.boundAccountId = accountId
+            emitState()
+
+            try {
+                val messenger = bindSlotMessenger(slotIdx)
+                if (launchGen != globalGen || rt.launchGen != accGen || rt.status != "STARTING") {
+                    slotConns[slotIdx]?.boundAccountId = null
+                    rt.slotIndex = 0
+                    return@launch
+                }
+
+                val pg = store.listProxyGroups().find { it.id == freshAcc.proxyGroupId }
+                val snap = store.loadSessionSnapshot(accountId)
+
+                val b = Bundle().apply {
+                    putString(SlotProtocol.KEY_ACCOUNT_ID, freshAcc.id)
+                    putString(SlotProtocol.KEY_USERNAME, freshAcc.username)
+                    putString(SlotProtocol.KEY_PASSWORD, freshAcc.password)
+                    putString(SlotProtocol.KEY_CHAR_NAME, freshAcc.charName)
+                    putString(SlotProtocol.KEY_ROLE, freshAcc.role)
+                    putString(SlotProtocol.KEY_GAME_URL, freshSettings.gameUrl)
+                    putString(SlotProtocol.KEY_PROXY_URL, pg?.proxyUrl ?: "")
+                    putString(SlotProtocol.KEY_PROXY_USER, pg?.username ?: "")
+                    putString(SlotProtocol.KEY_PROXY_PASS, pg?.password ?: "")
+                    putString(SlotProtocol.KEY_AUTO_CONFIG, freshAcc.autoConfig.toJson().toString())
+                    putString(SlotProtocol.KEY_SNAPSHOT, snap?.toString() ?: "")
+                    putInt(SlotProtocol.KEY_TAB_INDEX, tabCounter++)
+                    putInt(SlotProtocol.KEY_FPS_MS, freshSettings.fpsHeadlessMs)
+                    putBoolean(SlotProtocol.KEY_BLOCK_ASSETS, freshSettings.blockHeavyAssets)
+                    putBoolean(SlotProtocol.KEY_LIGHT_CANVAS, freshSettings.disableCanvasRender)
+                    putInt(SlotProtocol.KEY_SOFT_RELOAD_MIN, freshSettings.softReloadMinutes)
+                }
+                val m = Message.obtain(null, SlotProtocol.CMD_START).apply {
+                    replyTo = serviceMessenger
+                    data = b
+                }
+                messenger.send(m)
+                rt.status = "LOGGING_IN"
+                rt.phase = "NAVIGATING"
+                logMsg(accountId, "Đã mở slot ẩn :slot$slotIdx (${pg?.name ?: "direct"})")
+                emitState()
+            } catch (err: Exception) {
+                slotConns[slotIdx]?.boundAccountId = null
+                rt.slotIndex = 0
+                rt.status = "ERROR"
+                rt.error = err.message ?: "Lỗi khởi động slot"
+                logMsg(accountId, "Lỗi khởi chạy: ${rt.error}", "error")
+                emitState()
+            }
+        }
+    }
+
+    suspend fun stopAccount(accountId: String, gracefulLogout: Boolean = false) {
+        val rt = runtimeFor(accountId)
+        rt.launchGen++
+        val slotIdx = rt.slotIndex
+        if (slotIdx in 1..MAX_ACCOUNTS_PER_IP) {
+            val sc = slotConns[slotIdx]
+            val messenger = sc?.serviceMessenger
+            if (messenger != null && messenger.binder.isBinderAlive) {
+                val reqId = UUID.randomUUID().toString()
+                val def = CompletableDeferred<Bundle>()
+                pendingReplies[reqId] = def
+                try {
+                    val m = Message.obtain(null, SlotProtocol.CMD_STOP).apply {
+                        replyTo = serviceMessenger
+                        data = Bundle().apply {
+                            putString(SlotProtocol.KEY_REQUEST_ID, reqId)
+                            putBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, gracefulLogout)
+                        }
+                    }
+                    messenger.send(m)
+                    withTimeoutOrNull(8000L) { def.await() }
+                } catch (_: Throwable) {
+                    pendingReplies.remove(reqId)
+                }
+            }
+            sc?.boundAccountId = null
+        }
+
+        rt.slotIndex = 0
+        rt.status = "STOPPED"
+        rt.phase = "OFFLINE"
+        rt.autoInstalled = false
+        rt.heapMb = 0.0
+        logMsg(accountId, if (gracefulLogout) "Đã đăng xuất sạch & tắt tab (đổi ca)" else "Đã dừng tài khoản")
+        emitState()
+    }
+
+    suspend fun openVisibleInspector(accountId: String) {
+        val acc = store.getAccount(accountId) ?: throw IllegalArgumentException("Không tìm thấy tài khoản")
+        val rt = runtimeFor(accountId)
+        val wasRunning = rt.status in listOf("LOGGING_IN", "RUNNING", "TRANSFERRING")
+
+        rt.status = "PAUSED_VISIBLE"
+        rt.phase = "VISIBLE_INSPECT"
+        rt.error = ""
+
+        var cookies = ""
+        var localJson = store.loadSessionSnapshot(accountId)?.toString() ?: "{}"
+        var sessionJson = "{}"
+
+        if (rt.slotIndex in 1..MAX_ACCOUNTS_PER_IP) {
+            val messenger = slotConns[rt.slotIndex]?.serviceMessenger
+            if (messenger != null && messenger.binder.isBinderAlive) {
+                val reqId = UUID.randomUUID().toString()
+                val def = CompletableDeferred<Bundle>()
+                pendingReplies[reqId] = def
+                try {
+                    val m = Message.obtain(null, SlotProtocol.CMD_EXPORT_INSPECT_SESSION).apply {
+                        replyTo = serviceMessenger
+                        data = Bundle().apply { putString(SlotProtocol.KEY_REQUEST_ID, reqId) }
+                    }
+                    messenger.send(m)
+                    val res = withTimeoutOrNull(4000L) { def.await() }
+                    if (res != null) {
+                        cookies = res.getString(SlotProtocol.KEY_COOKIES, "")
+                        localJson = res.getString(SlotProtocol.KEY_LOCAL_JSON, localJson)
+                        sessionJson = res.getString(SlotProtocol.KEY_SESSION_JSON, "{}")
+                    }
+                } catch (_: Throwable) {
+                    pendingReplies.remove(reqId)
+                }
+            }
+            stopAccount(accountId, gracefulLogout = false)
+        }
+
+        rt.status = "PAUSED_VISIBLE"
+        rt.phase = "VISIBLE_INSPECT"
+        rt.error = ""
+        emitState()
+
+        val settings = store.getSettings()
+        val pg = store.listProxyGroups().find { it.id == acc.proxyGroupId }
+
+        val intent = Intent(this, InspectActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(InspectActivity.EXTRA_ACCOUNT_ID, acc.id)
+            putExtra(InspectActivity.EXTRA_USERNAME, acc.username)
+            putExtra(InspectActivity.EXTRA_PASSWORD, acc.password)
+            putExtra(InspectActivity.EXTRA_CHAR_NAME, acc.charName)
+            putExtra(InspectActivity.EXTRA_GAME_URL, settings.gameUrl)
+            putExtra(InspectActivity.EXTRA_PROXY_URL, pg?.proxyUrl ?: "")
+            putExtra(InspectActivity.EXTRA_PROXY_USER, pg?.username ?: "")
+            putExtra(InspectActivity.EXTRA_PROXY_PASS, pg?.password ?: "")
+            putExtra(InspectActivity.EXTRA_COOKIES, cookies)
+            putExtra(InspectActivity.EXTRA_LOCAL_JSON, localJson)
+            putExtra(InspectActivity.EXTRA_SESSION_JSON, sessionJson)
+            putExtra(InspectActivity.EXTRA_WAS_RUNNING, wasRunning)
+        }
+        startActivity(intent)
+        logMsg(accountId, "Đã mở màn hình Xem trực tiếp & đồng bộ phiên vào game (tạm dừng chạy ngầm)")
+    }
+
+    fun onInspectClosed(accountId: String, updatedLocalJson: String?, wasRunning: Boolean) {
+        if (!updatedLocalJson.isNullOrBlank()) {
+            try {
+                store.saveSessionSnapshot(accountId, JSONObject(updatedLocalJson))
+            } catch (_: Exception) {}
+        }
+        val rt = workers[accountId] ?: return
+        if (rt.status == "PAUSED_VISIBLE") {
+            rt.status = "STOPPED"
+            rt.phase = "OFFLINE"
+            if (wasRunning) {
+                logMsg(accountId, "Đóng màn hình Xem -> tự động chạy lại chế độ ngầm")
+                emitState()
+                mainHandler.postDelayed({
+                    try {
+                        startAccount(accountId, bypassStagger = true)
+                    } catch (_: Exception) {}
+                }, 900L)
+            } else {
+                logMsg(accountId, "Đã đóng màn hình Xem")
+                emitState()
+            }
+        }
+    }
+
+    suspend fun scanMainCharName(accountId: String): JSONObject {
+        val acc = store.getAccount(accountId) ?: throw IllegalArgumentException("Không tìm thấy tài khoản")
+        val rt = runtimeFor(accountId)
+        if (acc.charName.isNotEmpty() && !acc.charName.equals("võ lâm idle", ignoreCase = true)) {
+            syncMainCharNameToClones(acc.id, acc.charName, true)
+            return JSONObject().put("charName", acc.charName).put("synced", true)
+        }
+        if (rt.status == "RUNNING" && rt.slotIndex in 1..MAX_ACCOUNTS_PER_IP) {
+            val messenger = slotConns[rt.slotIndex]?.serviceMessenger
+            if (messenger != null) {
+                val reqId = UUID.randomUUID().toString()
+                val def = CompletableDeferred<Bundle>()
+                pendingReplies[reqId] = def
+                val m = Message.obtain(null, SlotProtocol.CMD_SCAN_CHAR_NAME).apply {
+                    replyTo = serviceMessenger
+                    data = Bundle().apply { putString(SlotProtocol.KEY_REQUEST_ID, reqId) }
+                }
+                messenger.send(m)
+                val res = withTimeoutOrNull(11_000L) { def.await() }
+                val found = res?.getString(SlotProtocol.KEY_CHAR_NAME, "") ?: ""
+                if (found.isNotEmpty()) {
+                    onCharNameDetected(acc.id, found)
+                    return JSONObject().put("charName", found).put("synced", true)
+                }
+            }
+        }
+        if (rt.status in listOf("STOPPED", "ERROR")) {
+            val guard = canStartAccountOnIp(acc, getRunningAccountsList(), store.listProxyGroups(), store.getSettings())
+            if (!guard.allowed) {
+                return JSONObject().put("blocked", true).put("reason", guard.reason)
+            }
+            startAccount(acc.id, bypassStagger = true)
+            logMsg(acc.id, "Đang đăng nhập nhanh Nick Chính để quét tên nhân vật & đồng bộ cho các Clone...")
+            return JSONObject().put("started", true).put("charName", "")
+        }
+        return JSONObject().put("pending", true).put("charName", acc.charName)
+    }
+
+    suspend fun runTransferForAccount(accountId: String): JSONObject {
+        val acc = store.getAccount(accountId) ?: return JSONObject().put("ok", false).put("error", "Không tìm thấy tài khoản")
+        val rt = runtimeFor(accountId)
+        if (rt.status != "RUNNING" || rt.slotIndex !in 1..MAX_ACCOUNTS_PER_IP) {
+            return JSONObject().put("ok", false).put("error", "Tài khoản chưa sẵn sàng trong game")
+        }
+        val isMain = acc.role == "MAIN"
+        val targetChar = resolveTargetMainCharName(acc)
+        if (!isMain && targetChar.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "Chưa xác định được tên nhân vật Chính (Main) nhận Thư")
+        }
+
+        val messenger = slotConns[rt.slotIndex]?.serviceMessenger
+            ?: return JSONObject().put("ok", false).put("error", "Mất kết nối tới slot worker")
+
+        rt.status = "TRANSFERRING"
+        emitState()
+        try {
+            val reqId = UUID.randomUUID().toString()
+            val def = CompletableDeferred<Bundle>()
+            pendingReplies[reqId] = def
+            val m = Message.obtain(null, SlotProtocol.CMD_RUN_TRANSFER).apply {
+                replyTo = serviceMessenger
+                data = Bundle().apply {
+                    putString(SlotProtocol.KEY_REQUEST_ID, reqId)
+                    putString(SlotProtocol.KEY_TARGET_MAIN_CHAR, targetChar)
+                    putString(SlotProtocol.KEY_TRANSFER_CONFIG, acc.transferConfig.toJson().toString())
+                }
+            }
+            messenger.send(m)
+            val resBundle = withTimeoutOrNull(45_000L) { def.await() }
+            val resJson = try {
+                JSONObject(resBundle?.getString(SlotProtocol.KEY_PAYLOAD, "{}") ?: "{}")
+            } catch (_: Exception) {
+                JSONObject().put("ok", false).put("error", "Quá thời gian chờ gửi Thư")
+            }
+
+            val ok = resJson.optBoolean("ok", false)
+            val claimed = resJson.optInt("claimed", 0)
+            val sentKnb = resJson.optLong("sentKnb", 0L)
+            val sentItems = resJson.optInt("sentItems", 0)
+            val ka = resJson.optLong("knbAfter", -1L)
+            if (ka >= 0L) rt.knb = ka
+            if (claimed > 0) {
+                logMsg(accountId, "📬 Nick Chính đã nhận $claimed thư tài nguyên từ Clone!", "success")
+            }
+
+            val intervalMs = acc.transferConfig.intervalMinutes.coerceAtLeast(10) * 60_000L
+            if (!ok && sentKnb == 0L && sentItems == 0) {
+                rt.lastTransferAt = System.currentTimeMillis() - (intervalMs - 300_000L).coerceAtLeast(0L)
+                logMsg(accountId, "⚠️ Dồn Thư thất bại: ${resJson.optString("error", "không rõ")}", "warn")
+            } else {
+                rt.lastTransferAt = System.currentTimeMillis()
+                if (sentKnb > 0L || sentItems > 0) {
+                    store.recordTransferStats(accountId, knb = sentKnb, items = sentItems)
+                    if (isMain) {
+                        logMsg(accountId, "📦 Nick Chính đã dồn Thư đi [$targetChar]: $sentKnb KNB + $sentItems vật phẩm", "success")
+                    } else {
+                        logMsg(accountId, "📦 Đã gửi Thư về [$targetChar]: $sentKnb KNB không khóa + $sentItems vật phẩm", "success")
+                        val hasRunningMain = store.listAccounts().any {
+                            it.role == "MAIN" && workers[it.id]?.status == "RUNNING"
+                        }
+                        if (hasRunningMain) {
+                            claimAllOnMains()
+                        } else {
+                            pendingMainMailSweep = true
+                        }
+                    }
+                } else if (claimed == 0) {
+                    logMsg(accountId, "Kiểm tra dồn tài nguyên: chưa đủ ngưỡng KNB / không có đồ cần gửi")
+                }
+            }
+            return resJson
+        } finally {
+            if (rt.status == "TRANSFERRING") rt.status = "RUNNING"
+            emitState()
+        }
+    }
+
+    suspend fun claimAllOnMains(): JSONArray {
+        val results = JSONArray()
+        for (main in store.listAccounts().filter { it.role == "MAIN" }) {
+            val rt = workers[main.id] ?: continue
+            if (rt.status != "RUNNING" || rt.slotIndex !in 1..MAX_ACCOUNTS_PER_IP) continue
+            val messenger = slotConns[rt.slotIndex]?.serviceMessenger ?: continue
+            val reqId = UUID.randomUUID().toString()
+            val def = CompletableDeferred<Bundle>()
+            pendingReplies[reqId] = def
+            try {
+                val m = Message.obtain(null, SlotProtocol.CMD_RUN_CLAIM_MAIL).apply {
+                    replyTo = serviceMessenger
+                    data = Bundle().apply { putString(SlotProtocol.KEY_REQUEST_ID, reqId) }
+                }
+                messenger.send(m)
+                val b = withTimeoutOrNull(14_000L) { def.await() }
+                val r = try {
+                    JSONObject(b?.getString(SlotProtocol.KEY_PAYLOAD, "{}") ?: "{}")
+                } catch (_: Exception) {
+                    JSONObject()
+                }
+                val claimed = r.optInt("claimed", 0)
+                if (claimed > 0) {
+                    logMsg(main.id, "📬 Nick Chính đã nhận $claimed thư tài nguyên từ Clone!", "success")
+                }
+                r.put("accountId", main.id)
+                results.put(r)
+            } catch (_: Throwable) {
+                pendingReplies.remove(reqId)
+            }
+        }
+        return results
+    }
+
+    fun pushAutoConfigToRunning(accountId: String, immediate: Boolean = true) {
+        val acc = store.getAccount(accountId) ?: return
+        val rt = workers[accountId] ?: return
+        if (rt.status != "RUNNING" || rt.slotIndex !in 1..MAX_ACCOUNTS_PER_IP) return
+        val messenger = slotConns[rt.slotIndex]?.serviceMessenger ?: return
+        try {
+            val m = Message.obtain(null, SlotProtocol.CMD_PUSH_AUTO).apply {
+                replyTo = serviceMessenger
+                data = Bundle().apply {
+                    putString(SlotProtocol.KEY_AUTO_CONFIG, acc.autoConfig.toJson().toString())
+                    putBoolean(SlotProtocol.KEY_IMMEDIATE, immediate)
+                }
+            }
+            messenger.send(m)
+            logMsg(accountId, "Đã cập nhật cấu hình Auto tức thì")
+        } catch (_: Throwable) {}
+    }
+
+    fun startAllWithShiftPlan() {
+        schedulerRunning = true
+        acquireWakeLocks()
+        val settings = store.getSettings()
+        if (settings.schedulerMode == "FIXED_SHIFT") {
+            val plan = buildShiftPlan(store.listAccounts(), store.listProxyGroups(), settings)
+            for ((groupId, gp) in plan.entries) {
+                if (gp.shifts.isEmpty()) continue
+                val st = shiftState.computeIfAbsent(groupId) { 0 to System.currentTimeMillis() }
+                val activeShift = gp.shifts[st.first % gp.shifts.size]
+                for (acc in activeShift.filter { it.role == "MAIN" }) {
+                    try { startAccount(acc.id, bypassStagger = true) } catch (_: Exception) {}
+                }
+                for (acc in activeShift.filter { it.role != "MAIN" }) {
+                    try { startAccount(acc.id) } catch (_: Exception) {}
+                }
+            }
+            logMsg(null, "Đã khởi động điều phối Xoay Ca cố định (<= 8 acc/IP)")
+            emitState()
+            return
+        }
+        scope.launch {
+            runSchedulerStep()
+        }
+        logMsg(null, "Đã khởi động điều phối Cuốn Chiếu + Boss HK (<= 8 acc/IP)")
+        emitState()
+    }
+
+    suspend fun rotateProxyGroupShift(groupId: String) {
+        val settings = store.getSettings()
+        val plan = buildShiftPlan(store.listAccounts(), store.listProxyGroups(), settings)
+        val gp = plan[groupId] ?: throw IllegalArgumentException("Không tìm thấy nhóm IP")
+        if (gp.shifts.size <= 1) throw IllegalArgumentException("Nhóm IP này chỉ có 1 ca, không cần xoay ca.")
+
+        val cur = shiftState[groupId] ?: (0 to System.currentTimeMillis())
+        val prevShift = gp.shifts[cur.first % gp.shifts.size]
+        val nextIdx = (cur.first + 1) % gp.shifts.size
+        val nextShift = gp.shifts[nextIdx]
+        val nextIds = nextShift.map { it.id }.toSet()
+
+        for (acc in prevShift) {
+            if (nextIds.contains(acc.id)) continue
+            val rt = workers[acc.id]
+            if (rt != null && rt.status == "RUNNING") {
+                if (acc.role == "CLONE" && acc.transferConfig.transferAfterDaily) {
+                    runTransferForAccount(acc.id)
+                }
+                stopAccount(acc.id, gracefulLogout = true)
+            }
+        }
+        shiftState[groupId] = nextIdx to System.currentTimeMillis()
+        logMsg(null, "🔄 Nhóm \"${gp.groupName}\" chuyển sang Ca ${nextIdx + 1}/${gp.shifts.size}")
+        for (acc in nextShift) {
+            val st = workers[acc.id]?.status ?: "STOPPED"
+            if (st == "STOPPED" || st == "ERROR") {
+                try { startAccount(acc.id) } catch (_: Exception) {}
+            }
+        }
+        emitState()
+    }
+
+    suspend fun stopAll() {
+        schedulerRunning = false
+        launchGen++
+        val ids = workers.keys.toList()
+        for (id in ids) {
+            stopAccount(id, gracefulLogout = false)
+        }
+        // Kill every bound slot process to reclaim 100% WebView memory immediately
+        for ((_, sc) in slotConns.entries) {
+            sc.boundAccountId = null
+            try {
+                sc.serviceMessenger?.send(Message.obtain(null, SlotProtocol.CMD_KILL_PROCESS))
+            } catch (_: Throwable) {}
+            sc.connection?.let { c ->
+                try { unbindService(c) } catch (_: Throwable) {}
+            }
+            sc.serviceMessenger = null
+            sc.connection = null
+        }
+        releaseWakeLocks()
+        System.gc()
+        emitState()
+    }
+
+    private suspend fun runWatchdogCycle() {
+        if (watchdogBusy) return
+        watchdogBusy = true
+        try {
+            // Check periodic mail transfer on running accounts (settled >= 30s)
+            val now = System.currentTimeMillis()
+            for (acc in store.listAccounts()) {
+                val rt = workers[acc.id] ?: continue
+                if (rt.status != "RUNNING" || rt.finishingOut) continue
+                val canSendPeriodic = acc.role == "CLONE" || (acc.role == "MAIN" && resolveTargetMainCharName(acc).isNotEmpty())
+                if (canSendPeriodic && acc.transferConfig.enabled && rt.startedAt != null && (now - rt.startedAt!!) >= 30_000L) {
+                    val intervalMs = acc.transferConfig.intervalMinutes.coerceAtLeast(10) * 60_000L
+                    val due = rt.lastTransferAt == null || (now - rt.lastTransferAt!!) >= intervalMs
+                    if (due) {
+                        runTransferForAccount(acc.id)
+                    }
+                }
+            }
+
+            if (schedulerRunning) {
+                runSchedulerStep()
+            }
+        } finally {
+            watchdogBusy = false
+        }
+    }
+
+    private fun hasClearedBossSlot(acc: AccountRecord, rt: WorkerRuntimeState?, bossWin: BossHkWindow, vnDate: String): Boolean {
+        val targetSlot = normalizeSlotId(bossWin.slotId)
+        if (targetSlot.isEmpty()) return false
+        val dbHit = acc.dailyProgress.bossHkKillsDate == vnDate &&
+            acc.dailyProgress.bossHkSlotsDone.any { normalizeSlotId(it) == targetSlot }
+        val liveHit = normalizeSlotId(rt?.telemetry?.optString("bossHkClearedSlot", "")) == targetSlot
+        return dbHit || liveHit
+    }
+
+    private suspend fun runSchedulerStep() {
+        val settings = store.getSettings()
+        val accounts = store.listAccounts()
+        val proxyGroups = store.listProxyGroups()
+        val vnClock = getVnClock()
+        val bossWin = if (settings.bossHkSchedulerEnabled) {
+            getBossHkWindow(prepMinutes = settings.bossHkPrepMinutes, durationMinutes = 20)
+        } else {
+            BossHkWindow(active = false, phase = "IDLE")
+        }
+
+        // Branch 1: Boss Hoàng Kim Preemption (Methods A & B)
+        if (bossWin.active) {
+            var pausedIds = getPausedIdsSet()
+            var activeNonPaused = getRunningAccountsList().filter { !pausedIds.contains(it.id) }
+            var wavePlan = selectBossHkWavePlan(accounts, activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate)
+
+            if (lastBossSlotId != bossWin.slotId || lastBossMode != wavePlan.effectiveMode) {
+                lastBossSlotId = bossWin.slotId
+                lastBossMode = wavePlan.effectiveMode
+                val modeDesc = if (wavePlan.effectiveMode == "ALL_GROUPS_BURST") "Phương án B: Bung đa Proxy" else "Phương án A: Tiếp sức từng đợt"
+                logMsg(null, "👹 Khung giờ Boss Hoàng Kim ${bossWin.label} ($modeDesc) — ${wavePlan.doneCount}/${wavePlan.totalEnabled} acc đã xong")
+            }
+
+            val maxFightMs = settings.bossHkMaxFightMinutes.coerceAtLeast(2) * 60_000L
+            val stopIds = wavePlan.toStop.map { it.id }.toSet()
+
+            for (acc in activeNonPaused) {
+                val rt = runtimeFor(acc.id)
+                if (rt.bossSlotTrackedId != bossWin.slotId) {
+                    rt.bossSlotTrackedId = bossWin.slotId
+                    rt.bossSlotStartedAt = 0L
+                }
+                if (bossWin.phase == "FIGHT" && rt.status == "RUNNING" && rt.bossSlotStartedAt == 0L) {
+                    rt.bossSlotStartedAt = System.currentTimeMillis()
+                }
+                if (rt.finishingOut || rt.status != "RUNNING") continue
+
+                val clearedDb = hasClearedBossSlot(acc, rt, bossWin, vnClock.vnDate)
+                val timedOutFight = bossWin.phase == "FIGHT" && wavePlan.pendingCount > 0 &&
+                    rt.bossSlotStartedAt > 0L && (System.currentTimeMillis() - rt.bossSlotStartedAt) >= maxFightMs
+                if ((clearedDb || timedOutFight || stopIds.contains(acc.id)) &&
+                    (wavePlan.pendingCount > 0 || acc.dailyProgress.farmDoneDate == vnClock.vnDate)
+                ) {
+                    rt.finishingOut = true
+                    if (acc.transferConfig.enabled && rt.startedAt != null && (System.currentTimeMillis() - rt.startedAt!!) >= 30_000L) {
+                        runTransferForAccount(acc.id)
+                    }
+                    stopAccount(acc.id, gracefulLogout = true)
+                    logMsg(acc.id, "👹 [${acc.username}] Đã xong lượt Boss HK ${bossWin.label} → nhường slot!")
+                }
+            }
+
+            pausedIds = getPausedIdsSet()
+            activeNonPaused = getRunningAccountsList().filter { !pausedIds.contains(it.id) }
+            wavePlan = selectBossHkWavePlan(store.listAccounts(), activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate)
+            for (acc in wavePlan.toStart) {
+                try {
+                    startAccount(acc.id, maxTabsOverride = wavePlan.globalBossCap)
+                } catch (_: Exception) {}
+            }
+            return
+        }
+
+        // Branch 2: Normal Hours
+        if (lastBossSlotId.isNotEmpty()) {
+            lastBossSlotId = ""
+            lastBossMode = ""
+            logMsg(null, "✅ Kết thúc khung giờ Boss HK → trở về chế độ Farm Gọn Cuốn Chiếu")
+        }
+
+        if (settings.schedulerMode == "FIXED_SHIFT") {
+            if (settings.shiftRotationEnabled) {
+                val shiftMs = settings.shiftDurationMinutes * 60_000L
+                val plan = buildShiftPlan(accounts, proxyGroups, settings)
+                for ((groupId, gp) in plan.entries) {
+                    if (!gp.needsRotation || gp.shifts.size <= 1) continue
+                    val st = shiftState[groupId] ?: continue
+                    val timeUp = System.currentTimeMillis() - st.second >= shiftMs
+                    val curBatch = gp.shifts[st.first % gp.shifts.size]
+                    val clonesInBatch = curBatch.filter { it.role == "CLONE" }
+                    val allDailyDone = settings.autoSwitchWhenDailyDone && clonesInBatch.isNotEmpty() && clonesInBatch.all { c ->
+                        val rt = workers[c.id]
+                        rt?.status == "RUNNING" && rt.telemetry.optString("daTauQuest", "").contains("(Xong)")
+                    }
+                    if (timeUp || allDailyDone) rotateProxyGroupShift(groupId)
+                }
+            }
+            return
+        }
+
+        // DYNAMIC_QUEUE
+        val maxTabs = settings.maxConcurrentTabs
+        if (maxTabs > 0) {
+            val runningAll = getRunningAccountsList()
+            if (runningAll.size > maxTabs) {
+                var excess = runningAll.size - maxTabs
+                val trimSorted = runningAll.sortedBy { if (it.dailyProgress.farmDoneDate == vnClock.vnDate) 0 else 1 }
+                for (acc in trimSorted) {
+                    if (excess <= 0) break
+                    val rt = runtimeFor(acc.id)
+                    if (rt.status == "PAUSED_VISIBLE" || rt.finishingOut) continue
+                    if (rt.status == "RUNNING" && acc.transferConfig.enabled && rt.startedAt != null && (System.currentTimeMillis() - rt.startedAt!!) >= 30_000L) {
+                        rt.finishingOut = true
+                        runTransferForAccount(acc.id)
+                    }
+                    stopAccount(acc.id, gracefulLogout = true)
+                    excess--
+                }
+            }
+        }
+
+        for (acc in store.listAccounts()) {
+            val rt = workers[acc.id] ?: continue
+            if (rt.status != "RUNNING" || rt.finishingOut) continue
+
+            if (rt.mailSweepOnly) {
+                if (rt.startedAt != null && (System.currentTimeMillis() - rt.startedAt!!) >= 20_000L) {
+                    rt.finishingOut = true
+                    runTransferForAccount(acc.id)
+                    pendingMainMailSweep = false
+                    logMsg(acc.id, "📬 Nick Chính đã thu & chuyển xong Thư → tự đăng xuất nhường slot", "success")
+                    stopAccount(acc.id, gracefulLogout = true)
+                }
+                continue
+            }
+
+            if (acc.role == "MAIN" && !settings.mainYieldSlotWhenDone) continue
+
+            val evalRes = evaluateAccountFarmDone(acc, rt, settings, vnClock.vnDate)
+            val dhbSettled = rt.dhbDoneSeenAt == 0L || (System.currentTimeMillis() - rt.dhbDoneSeenAt) >= 15_000L
+            if (evalRes.done && dhbSettled) {
+                rt.finishingOut = true
+                if (acc.transferConfig.enabled) {
+                    runTransferForAccount(acc.id)
+                }
+                store.markAccountFarmDone(acc.id, vnClock.vnDate)
+                logMsg(acc.id, "✅ [${acc.username}] Hoàn tất Farm Gọn (${evalRes.reason}) & đã dồn Thư → tự đăng xuất nhường slot!", "success")
+                stopAccount(acc.id, gracefulLogout = true)
+            }
+        }
+
+        val pausedIdsNow = getPausedIdsSet()
+        val runningIdsNow = getRunningAccountsList().filter { !pausedIdsNow.contains(it.id) }.map { it.id }.toSet()
+        val nextPlan = selectNextAccountsForDynamicQueue(
+            accounts = store.listAccounts(),
+            runningIds = runningIdsNow,
+            pausedIds = pausedIdsNow,
+            proxyGroups = proxyGroups,
+            settings = settings,
+            vnDate = vnClock.vnDate,
+            pendingMainMailSweep = pendingMainMailSweep
+        )
+        for (item in nextPlan.toStart) {
+            if (item.mailSweepOnly) pendingMainMailSweep = false
+            try {
+                startAccount(item.account.id, mailSweepOnly = item.mailSweepOnly)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun applyCompactFarmPresetAll(): JSONObject {
+        val updatedCount = store.applyAutoToAllAccounts(AutoConfig.compactFarmPreset().toJson())
+        store.updateSettings(JSONObject().apply {
+            put("schedulerMode", "DYNAMIC_QUEUE")
+            put("mainYieldSlotWhenDone", true)
+            put("bossHkSchedulerEnabled", true)
+        })
+        var pushed = 0
+        for (acc in store.listAccounts()) {
+            if (workers[acc.id]?.status == "RUNNING") {
+                pushAutoConfigToRunning(acc.id, immediate = true)
+                pushed++
+            }
+        }
+        logMsg(null, "⚡ Đã áp dụng Preset Farm Gọn KNB cho $updatedCount acc ($pushed đang chạy) & bật Cuốn Chiếu + Boss HK", "success")
+        emitState()
+        return JSONObject().put("updatedCount", updatedCount).put("pushedRunningCount", pushed)
+    }
+
+    fun resetDailyQueue(accountId: String? = null): Int {
+        val count = store.resetDailyProgress(accountId)
+        pendingMainMailSweep = false
+        logMsg(null, "🔄 Đã đặt lại hàng chờ ngày hôm nay cho $count tài khoản")
+        emitState()
+        return count
+    }
+
+    fun resetTransferStats(): Int {
+        val count = store.resetAllTransferStats()
+        logMsg(null, "🗑 Đã đặt lại thống kê dồn Thư về 0 ($count tài khoản)")
+        emitState()
+        return count
+    }
+
+    fun freeRamAll(): JSONObject {
+        var cleaned = 0
+        for (sc in slotConns.values) {
+            val m = sc.serviceMessenger ?: continue
+            if (sc.boundAccountId.isNullOrEmpty() || !m.binder.isBinderAlive) continue
+            try {
+                m.send(Message.obtain(null, SlotProtocol.CMD_FREE_RAM))
+                cleaned++
+            } catch (_: Throwable) {}
+        }
+        System.gc()
+        val sys = getSystemMetrics()
+        logMsg(null, "🧹 Đã dọn RAM trên $cleaned tab — RAM máy: ${sys.optDouble("usedRamGb")}/${sys.optDouble("totalRamGb")} GB (${sys.optInt("ramPercent")}%)", "success")
+        emitState()
+        return JSONObject().put("ok", true).put("tabsCleaned", cleaned).put("system", sys)
+    }
+
+    fun getSystemMetrics(): JSONObject {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(mi)
+        val totalGb = Math.round((mi.totalMem / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0
+        val freeGb = Math.round((mi.availMem / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0
+        val usedGb = Math.round(((mi.totalMem - mi.availMem).coerceAtLeast(0L) / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0
+        val pct = if (mi.totalMem > 0) ((mi.totalMem - mi.availMem) * 100 / mi.totalMem).toInt() else 0
+
+        val runningWorkers = workers.values.filter { it.status in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING") }
+        val totalHeapMb = Math.round(runningWorkers.sumOf { it.heapMb } * 10.0) / 10.0
+        val activeSlots = slotConns.values.count { !it.boundAccountId.isNullOrEmpty() }
+
+        return JSONObject().apply {
+            put("totalRamGb", totalGb)
+            put("usedRamGb", usedGb)
+            put("freeRamGb", freeGb)
+            put("ramPercent", pct)
+            put("lowMemory", mi.lowMemory)
+            put("activeEngine", "android-webview-multiprocess")
+            put("activeSlots", activeSlots)
+            put("totalHeapMb", totalHeapMb)
+            put("appVersion", BuildConfig.VERSION_NAME)
+        }
+    }
+
+    fun getDashboardSnapshot(): JSONObject {
+        val accounts = store.listAccounts()
+        val proxyGroups = store.listProxyGroups()
+        val settings = store.getSettings()
+        val plan = buildShiftPlan(accounts, proxyGroups, settings)
+        val vnClock = getVnClock()
+
+        val enrichedAccs = JSONArray()
+        for (acc in accounts) {
+            val rt = runtimeFor(acc.id)
+            val waitingFor = if (rt.status == "RUNNING") {
+                evaluateAccountFarmDone(acc, rt, settings, vnClock.vnDate).waitingFor
+            } else {
+                emptyList()
+            }
+            val accJson = acc.toJson(maskPassword = true)
+            accJson.put("runtime", JSONObject().apply {
+                put("status", rt.status)
+                put("phase", rt.phase)
+                put("error", rt.error)
+                put("slotIndex", rt.slotIndex)
+                put("charName", rt.charName.ifBlank { acc.charName })
+                put("gold", rt.gold)
+                put("knb", rt.knb)
+                put("mapName", rt.mapName)
+                put("actionStatus", rt.actionStatus)
+                put("telemetry", rt.telemetry)
+                put("waitingFor", JSONArray(waitingFor))
+                put("heapMb", rt.heapMb)
+                put("startedAt", rt.startedAt ?: JSONObject.NULL)
+                put("lastSeenAt", rt.lastSeenAt ?: JSONObject.NULL)
+                put("lastTransferAt", rt.lastTransferAt ?: JSONObject.NULL)
+            })
+            enrichedAccs.put(accJson)
+        }
+
+        val shiftSummary = JSONArray()
+        for ((groupId, gp) in plan.entries) {
+            val st = shiftState[groupId] ?: (0 to null)
+            val onlineCount = accounts.count { a ->
+                val stRt = workers[a.id]?.status
+                a.proxyGroupId.ifBlank { "direct" } == groupId && stRt in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING")
+            }
+            shiftSummary.put(JSONObject().apply {
+                put("groupId", groupId)
+                put("groupName", gp.groupName)
+                put("proxyUrl", gp.proxyUrl)
+                put("cap", gp.cap)
+                put("onlineCount", onlineCount)
+                put("totalAccounts", gp.totalAccounts)
+                put("needsRotation", gp.needsRotation)
+                put("totalShifts", gp.shifts.size)
+                put("currentShiftIdx", st.first % gp.shifts.size.coerceAtLeast(1))
+                put("shiftStartedAt", st.second ?: JSONObject.NULL)
+            })
+        }
+
+        val enabledAccounts = accounts.filter { it.enabled }
+        val farmDoneCount = enabledAccounts.count { it.dailyProgress.farmDoneDate == vnClock.vnDate }
+        val bossWin = getBossHkWindow(prepMinutes = settings.bossHkPrepMinutes, durationMinutes = 20)
+        val paused = getPausedIdsSet()
+        val nonPausedRunning = getRunningAccountsList().filter { !paused.contains(it.id) }
+        val bossPlan = selectBossHkWavePlan(accounts, nonPausedRunning, paused, proxyGroups, settings, bossWin, vnClock.vnDate)
+
+        val logsArr = JSONArray()
+        logs.takeLast(100).forEach { logsArr.put(it.toJson()) }
+
+        val pgArr = JSONArray()
+        proxyGroups.forEach { pgArr.put(it.toJson()) }
+
+        return JSONObject().apply {
+            put("schedulerRunning", schedulerRunning)
+            put("system", getSystemMetrics())
+            put("settings", settings.toJson())
+            put("proxyGroups", pgArr)
+            put("accounts", enrichedAccs)
+            put("shifts", shiftSummary)
+            put("queueSummary", JSONObject().apply {
+                put("vnDate", vnClock.vnDate)
+                put("schedulerMode", settings.schedulerMode)
+                put("farmDoneCount", farmDoneCount)
+                put("totalEnabled", enabledAccounts.size)
+                put("pendingMainMailSweep", pendingMainMailSweep)
+                put("bossHk", bossWin.toJson().apply {
+                    put("enabled", settings.bossHkSchedulerEnabled)
+                    put("effectiveMode", bossPlan.effectiveMode)
+                    put("doneCount", bossPlan.doneCount)
+                    put("pendingCount", bossPlan.pendingCount)
+                    put("totalEnabled", bossPlan.totalEnabled)
+                })
+            })
+            put("logs", logsArr)
+        }
+    }
+
+    fun exitApp() {
+        scope.launch {
+            stopAll()
+            server?.stop()
+            server = null
+            mainHandler.removeCallbacksAndMessages(null)
+            releaseWakeLocks()
+            sendBroadcast(Intent(ACTION_EXIT_UI).setPackage(packageName))
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "Chạy nền Clone Android",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Giữ tiến trình treo acc 24/7 ổn định"
+            }
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val launchIntent = Intent(this, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Clone Android • ${BuildConfig.VERSION_NAME}")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    private fun updateNotification() {
+        val running = getRunningAccountsList().count { workers[it.id]?.status in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING") }
+        val settings = store.getSettings()
+        val cap = if (settings.maxConcurrentTabs > 0) settings.maxConcurrentTabs else settings.maxAccountsPerIp
+        val vn = getVnClock()
+        val enabled = store.listAccounts().filter { it.enabled }
+        val done = enabled.count { it.dailyProgress.farmDoneDate == vn.vnDate }
+        val sys = getSystemMetrics()
+        val msg = "$running/$cap đang chạy | Xong ngày: $done/${enabled.size} | RAM trống: ${sys.optDouble("freeRamGb")}GB"
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildNotification(msg))
+    }
+
+    override fun onDestroy() {
+        instance = null
+        try { unregisterReceiver(inspectClosedReceiver) } catch (_: Throwable) {}
+        mainHandler.removeCallbacksAndMessages(null)
+        server?.stop()
+        server = null
+        releaseWakeLocks()
+        scope.cancel()
+        super.onDestroy()
+    }
+}

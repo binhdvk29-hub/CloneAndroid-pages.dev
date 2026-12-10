@@ -1,0 +1,339 @@
+package com.volam.cloneandroid
+
+import com.volam.cloneandroid.core.BOSS_HK_SLOTS_MIN
+import com.volam.cloneandroid.core.buildShiftPlan
+import com.volam.cloneandroid.core.canStartAccountOnIp
+import com.volam.cloneandroid.core.evaluateAccountFarmDone
+import com.volam.cloneandroid.core.getBossHkWindow
+import com.volam.cloneandroid.core.normalizeSlotId
+import com.volam.cloneandroid.core.selectBossHkWavePlan
+import com.volam.cloneandroid.core.selectNextAccountsForDynamicQueue
+import com.volam.cloneandroid.data.AutoConfig
+import com.volam.cloneandroid.data.ConfigStore
+import com.volam.cloneandroid.data.ProxyGroup
+import com.volam.cloneandroid.data.WorkerRuntimeState
+import com.volam.cloneandroid.data.normalizeDoiNguyenLieu
+import com.volam.cloneandroid.data.parseBulkAccounts
+import com.volam.cloneandroid.data.parseProxyInput
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.Calendar
+import java.util.TimeZone
+
+class ShiftSchedulerAndStoreTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun vnTimeMs(hour: Int, minute: Int, year: Int = 2026, month: Int = 12, day: Int = 10): Long {
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("GMT+7"))
+        cal.set(Calendar.YEAR, year)
+        cal.set(Calendar.MONTH, month - 1)
+        cal.set(Calendar.DAY_OF_MONTH, day)
+        cal.set(Calendar.HOUR_OF_DAY, hour)
+        cal.set(Calendar.MINUTE, minute)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
+
+    @Test
+    fun compactPresetAndHelpers_workAsExpected() {
+        val preset = AutoConfig.compactFarmPreset()
+        assertTrue(preset.dt)
+        assertTrue(preset.pb)
+        assertEquals(listOf("Đại Hồng Bao"), preset.doiNguyenLieu)
+        assertTrue(preset.dungDaiHongBao)
+        assertFalse(preset.pd)
+        assertFalse(preset.st)
+        assertFalse(preset.tbk)
+        assertFalse(preset.thap)
+        assertTrue(preset.afterDailyEnabled)
+
+        val normalized = normalizeDoiNguyenLieu(listOf("Bạc", "Đại Hồng Bao", "Đại Hồng Bao", "Kinh Nghiệm"))
+        assertEquals("Đại Hồng Bao", normalized.first())
+        assertEquals(normalized.distinct().size, normalized.size)
+
+        val parsed = parseProxyInput("user1:pass1@103.1.2.3:8080")
+        assertEquals("http://103.1.2.3:8080", parsed.proxyUrl)
+        assertEquals("user1", parsed.username)
+        assertEquals("pass1", parsed.password)
+
+        val bulk = parseBulkAccounts(
+            """
+            main01|passM|MAIN|direct
+            clone01|pass1|CLONE|direct
+            clone02|pass2
+            """.trimIndent(),
+            defaultMainAccountId = "main_id"
+        )
+        assertEquals(3, bulk.size)
+        assertEquals("MAIN", bulk[0].role)
+        assertEquals("CLONE", bulk[1].role)
+        assertEquals("main_id", bulk[1].mainAccountId)
+    }
+
+    @Test
+    fun configStore_persistsAccountsTransfersDailyProgressAndPresets() {
+        val storeDir: File = tempFolder.newFolder("store")
+        val store = ConfigStore(storeDir)
+        store.load()
+
+        // Mobile 6-8GB defaults: maxConcurrentTabs = 4
+        assertEquals(4, store.getSettings().maxConcurrentTabs)
+
+        val mainAcc = store.upsertAccount(
+            JSONObject()
+                .put("id", "main_1")
+                .put("username", "mainuser")
+                .put("password", "secret")
+                .put("role", "MAIN")
+                .put("charName", "DaiCaMain")
+        )
+        val (imported, warnings) = store.bulkImportAccounts(
+            "clone_a|p1|CLONE|direct\nclone_b|p2|CLONE|direct",
+            defaultRole = "CLONE",
+            defaultProxyGroupId = "direct",
+            defaultMainAccountId = mainAcc.id
+        )
+        assertEquals(2, imported.size)
+        assertTrue(warnings.isEmpty())
+
+        store.recordTransferStats(imported[0].id, gold = 5000L, knb = 120L, items = 3)
+        val updatedClone = store.getAccount(imported[0].id)!!
+        assertEquals(120L, updatedClone.stats.totalKnbSent)
+        assertEquals(3, updatedClone.stats.totalItemsSent)
+
+        assertTrue(store.markAccountFarmDone(imported[0].id, "2026-12-10"))
+        assertTrue(store.markAccountBossSlotDone(imported[0].id, "12:00", "2026-12-10"))
+        val reloaded = ConfigStore(storeDir)
+        reloaded.load()
+        val afterReload = reloaded.getAccount(imported[0].id)!!
+        assertEquals("2026-12-10", afterReload.dailyProgress.farmDoneDate)
+        assertTrue(afterReload.dailyProgress.bossHkSlotsDone.contains("12:00"))
+
+        val updatedCount = reloaded.applyAutoToAllAccounts(JSONObject().put("dt", true).put("pb", false))
+        assertEquals(3, updatedCount)
+        assertFalse(reloaded.getAccount(mainAcc.id)!!.autoConfig.pb)
+
+        assertEquals(3, reloaded.resetAllTransferStats())
+        assertEquals(0L, reloaded.getAccount(imported[0].id)!!.stats.totalKnbSent)
+        assertEquals(3, reloaded.resetDailyProgress(null))
+        assertEquals("", reloaded.getAccount(imported[0].id)!!.dailyProgress.farmDoneDate)
+    }
+
+    @Test
+    fun bossHkWindow_coversAllFourVnSlots() {
+        assertEquals(4, BOSS_HK_SLOTS_MIN.size)
+        assertEquals("2026-12-5_720", normalizeSlotId("2026-12-05_720"))
+        assertEquals("2026-1-10_930", normalizeSlotId("2026-01-10_930"))
+
+        val prep = getBossHkWindow(vnTimeMs(11, 58), prepMinutes = 3, durationMinutes = 20)
+        assertTrue(prep.active)
+        assertEquals("PREP", prep.phase)
+        assertEquals("2026-12-10_720", prep.slotId)
+        assertEquals("12:00", prep.label)
+
+        val live1530 = getBossHkWindow(vnTimeMs(15, 35), prepMinutes = 3, durationMinutes = 20)
+        assertTrue(live1530.active)
+        assertEquals("FIGHT", live1530.phase)
+        assertEquals("2026-12-10_930", live1530.slotId)
+        assertEquals("15:30", live1530.label)
+
+        val live1930 = getBossHkWindow(vnTimeMs(19, 45), prepMinutes = 3, durationMinutes = 20)
+        assertTrue(live1930.active)
+        assertEquals("2026-12-10_1170", live1930.slotId)
+        assertEquals("19:30", live1930.label)
+
+        val live2200 = getBossHkWindow(vnTimeMs(22, 10), prepMinutes = 3, durationMinutes = 20)
+        assertTrue(live2200.active)
+        assertEquals("2026-12-10_1320", live2200.slotId)
+        assertEquals("22:00", live2200.label)
+
+        val idle = getBossHkWindow(vnTimeMs(14, 0), prepMinutes = 3, durationMinutes = 20)
+        assertFalse(idle.active)
+        assertEquals("IDLE", idle.phase)
+        assertEquals("15:30", idle.nextLabel)
+    }
+
+    @Test
+    fun evaluateAccountFarmDone_handlesSettlingTasksDhbAndKnb() {
+        val store = ConfigStore(tempFolder.newFolder("eval"))
+        store.load()
+        val settings = store.getSettings()
+        val acc = store.upsertAccount(
+            JSONObject()
+                .put("id", "c1")
+                .put("username", "c1")
+                .put("role", "CLONE")
+                .put(
+                    "autoConfig",
+                    AutoConfig.compactFarmPreset().toJson().put("knbMua", 1000)
+                )
+        )
+        val now = 1_765_350_000_000L
+
+        // Settling guard (< 60s since startedAt)
+        val earlyRt = WorkerRuntimeState(
+            accountId = acc.id,
+            status = "RUNNING",
+            autoInstalled = true,
+            startedAt = now - 30_000L,
+            telemetry = JSONObject()
+                .put("dtDone", true)
+                .put("pbDone", true)
+                .put("dhbInBag", 0)
+                .put("dhbDone", 1)
+                .put("knbRem", 0)
+        )
+        val evalEarly = evaluateAccountFarmDone(acc, earlyRt, settings, "2026-12-10", now)
+        assertFalse(evalEarly.done)
+
+        // Waiting for PB + KNB + ĐHB + Mở ĐHB
+        val busyRt = WorkerRuntimeState(
+            accountId = acc.id,
+            status = "RUNNING",
+            autoInstalled = true,
+            startedAt = now - 180_000L,
+            telemetry = JSONObject()
+                .put("dtDone", true)
+                .put("pbDone", false)
+                .put("knbDone", 0)
+                .put("knbRem", 500)
+                .put("goldNow", 500_000L)
+                .put("dhbDone", 0)
+                .put("dhbInBag", 2)
+        )
+        val evalBusy = evaluateAccountFarmDone(acc, busyRt, settings, "2026-12-10", now)
+        assertFalse(evalBusy.done)
+        assertTrue(evalBusy.waitingFor.contains("PB"))
+        assertTrue(evalBusy.waitingFor.contains("KNB"))
+        assertTrue(evalBusy.waitingFor.contains("ĐHB"))
+        assertTrue(evalBusy.waitingFor.contains("Mở ĐHB"))
+
+        // Complete when DT + PB done, KNB done/low gold, DHB done & DHB opened (dhbInBag == 0)
+        val doneRt = WorkerRuntimeState(
+            accountId = acc.id,
+            status = "RUNNING",
+            autoInstalled = true,
+            startedAt = now - 200_000L,
+            telemetry = JSONObject()
+                .put("dtDone", true)
+                .put("pbDone", true)
+                .put("knbDone", 1000)
+                .put("knbRem", 0)
+                .put("goldNow", 500L)
+                .put("dhbDone", 1)
+                .put("dhbInBag", 0)
+        )
+        val evalDone = evaluateAccountFarmDone(acc, doneRt, settings, "2026-12-10", now)
+        assertTrue(evalDone.done)
+        assertEquals("COMPLETE", evalDone.reason)
+
+        // Timeout fallback
+        val timeoutRt = busyRt.copy(startedAt = now - (settings.maxMinutesPerAccount * 60_000L + 10_000L))
+        val evalTimeout = evaluateAccountFarmDone(acc, timeoutRt, settings, "2026-12-10", now)
+        assertTrue(evalTimeout.done)
+        assertEquals("TIMEOUT", evalTimeout.reason)
+    }
+
+    @Test
+    fun dynamicQueueAndIpCap_respectDefault4TabsAndYieldMain() {
+        val store = ConfigStore(tempFolder.newFolder("queue"))
+        store.load()
+        store.updateSettings(JSONObject().put("maxConcurrentTabs", 4))
+        val main = store.upsertAccount(JSONObject().put("id", "m1").put("username", "main").put("role", "MAIN"))
+        val clones = (1..9).map { i ->
+            store.upsertAccount(JSONObject().put("id", "c$i").put("username", "clone$i").put("role", "CLONE"))
+        }
+        val accounts = store.listAccounts()
+        val settings = store.getSettings()
+        val groups = listOf(ProxyGroup(id = "direct", name = "Direct IP"))
+
+        // Empty running -> pick at most 4 (default phone concurrency)
+        val plan = selectNextAccountsForDynamicQueue(
+            accounts = accounts,
+            runningIds = emptySet(),
+            proxyGroups = groups,
+            settings = settings,
+            vnDate = "2026-12-10"
+        )
+        assertEquals(4, plan.toStart.size)
+
+        // Even if user sets maxConcurrentTabs = 12, IP guard enforces <= 8 per IP
+        store.updateSettings(JSONObject().put("maxConcurrentTabs", 12))
+        val settings12 = store.getSettings()
+        val running8 = clones.take(8)
+        val ipCheck = canStartAccountOnIp(clones[8], running8, groups, settings12)
+        assertFalse(ipCheck.allowed)
+        assertEquals(8, ipCheck.cap)
+
+        // Main already done today, no clones left, pendingMainMailSweep = true -> wake Main in mailSweepOnly mode
+        store.markAccountFarmDone(main.id, "2026-12-10")
+        clones.forEach { store.markAccountFarmDone(it.id, "2026-12-10") }
+        val wakePlan = selectNextAccountsForDynamicQueue(
+            accounts = store.listAccounts(),
+            runningIds = emptySet(),
+            proxyGroups = groups,
+            settings = settings,
+            vnDate = "2026-12-10",
+            pendingMainMailSweep = true
+        )
+        assertEquals(1, wakePlan.toStart.size)
+        assertEquals(main.id, wakePlan.toStart.first().account.id)
+        assertTrue(wakePlan.toStart.first().mailSweepOnly)
+
+        val shiftPlan = buildShiftPlan(store.listAccounts(), groups, settings)
+        assertNotNull(shiftPlan["direct"])
+    }
+
+    @Test
+    fun bossHkWavePlan_supportsMethodAAndMethodB() {
+        val store = ConfigStore(tempFolder.newFolder("boss"))
+        store.load()
+        store.updateSettings(JSONObject().put("maxConcurrentTabs", 4).put("bossHkMode", "RELAY_WAVE"))
+        val accs = (1..6).map { i ->
+            store.upsertAccount(JSONObject().put("id", "b$i").put("username", "boss$i").put("role", "CLONE"))
+        }
+        val groups = listOf(ProxyGroup(id = "direct", name = "Direct"))
+        val win = getBossHkWindow(vnTimeMs(12, 2), prepMinutes = 3, durationMinutes = 20)
+        assertTrue(win.active)
+
+        // Mark accs[0] done for boss 12:00 while it is running -> Method A stops done acc and starts pending one
+        store.markAccountBossSlotDone(accs[0].id, win.slotId, "2026-12-10")
+        val allAccs = store.listAccounts()
+        val waveA = selectBossHkWavePlan(
+            accounts = allAccs,
+            runningAccounts = listOf(allAccs[0], allAccs[1]),
+            proxyGroups = groups,
+            settings = store.getSettings(),
+            bossWindow = win,
+            vnDate = "2026-12-10"
+        )
+        assertEquals("RELAY_WAVE", waveA.effectiveMode)
+        assertEquals(1, waveA.toStop.size)
+        assertEquals(accs[0].id, waveA.toStop.first().id)
+        assertEquals(3, waveA.toStart.size) // cap=4, 1 remaining running (accs[1]) -> 3 new starts
+
+        // Method B: ALL_GROUPS_BURST (raises cap to max(baseMaxTabs=4, bossHkBurstMaxTabs=8) = 8)
+        store.updateSettings(JSONObject().put("bossHkMode", "ALL_GROUPS_BURST"))
+        val waveB = selectBossHkWavePlan(
+            accounts = allAccs,
+            runningAccounts = emptyList(),
+            proxyGroups = groups,
+            settings = store.getSettings(),
+            bossWindow = win,
+            vnDate = "2026-12-10"
+        )
+        assertEquals("ALL_GROUPS_BURST", waveB.effectiveMode)
+        assertEquals(8, waveB.globalBossCap)
+        assertEquals(5, waveB.toStart.size)
+    }
+}
