@@ -240,6 +240,67 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(evalDone.done)
         assertEquals("COMPLETE", evalDone.reason)
 
+        // Manual/other-app completion flags (knbFlagDone + evAllDone)
+        val manualRt = WorkerRuntimeState(
+            accountId = acc.id,
+            status = "RUNNING",
+            autoInstalled = true,
+            startedAt = now - 70_000L,
+            telemetry = JSONObject()
+                .put("dtDone", true)
+                .put("pbDone", true)
+                .put("knbDone", 0)
+                .put("knbFlagDone", true)
+                .put("dhbDone", 0)
+                .put("evAllDone", true)
+                .put("dhbInBag", 0)
+        )
+        assertTrue(evaluateAccountFarmDone(acc, manualRt, settings, "2026-12-10", now).done)
+
+        // knbAffordable > 0 stays IN_PROGRESS; knbAffordable == 0 waits for knbSynced before 120s
+        val canAffordRt = manualRt.copy(
+            telemetry = JSONObject()
+                .put("dtDone", true)
+                .put("pbDone", true)
+                .put("knbDone", 0)
+                .put("knbAffordable", 50)
+                .put("knbSynced", false)
+                .put("dhbDone", 1)
+                .put("dhbInBag", 0)
+        )
+        assertFalse(evaluateAccountFarmDone(acc, canAffordRt, settings, "2026-12-10", now).done)
+
+        val unsyncedCantAfford = canAffordRt.copy(
+            telemetry = JSONObject(canAffordRt.telemetry.toString()).put("knbAffordable", 0).put("knbSynced", false)
+        )
+        assertFalse(evaluateAccountFarmDone(acc, unsyncedCantAfford, settings, "2026-12-10", now).done)
+
+        val syncedCantAfford = canAffordRt.copy(
+            telemetry = JSONObject()
+                .put("dtDone", true)
+                .put("pbDone", true)
+                .put("knbDone", 0)
+                .put("knbAffordable", 0)
+                .put("knbSynced", true)
+                .put("dhbDone", 0)
+                .put("dhbUnavailable", true)
+                .put("dhbInBag", 0)
+        )
+        assertTrue(evaluateAccountFarmDone(acc, syncedCantAfford, settings, "2026-12-10", now).done)
+
+        // Level < 20 exempts DT & KNB
+        val lowLevelRt = manualRt.copy(
+            telemetry = JSONObject()
+                .put("level", 15)
+                .put("dtDone", false)
+                .put("pbDone", true)
+                .put("knbDone", 0)
+                .put("knbAffordable", 10)
+                .put("dhbDone", 1)
+                .put("dhbInBag", 0)
+        )
+        assertTrue(evaluateAccountFarmDone(acc, lowLevelRt, settings, "2026-12-10", now).done)
+
         // Timeout fallback
         val timeoutRt = busyRt.copy(startedAt = now - (settings.maxMinutesPerAccount * 60_000L + 10_000L))
         val evalTimeout = evaluateAccountFarmDone(acc, timeoutRt, settings, "2026-12-10", now)

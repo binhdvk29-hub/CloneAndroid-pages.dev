@@ -306,17 +306,35 @@ fun evaluateAccountFarmDone(
     }
 
     val ac = account.autoConfig
-    val dtOk = !ac.dt || tel.optBoolean("dtDone", false) || tel.optString("daTauQuest", "").contains("(Xong)")
+    val levelVal = if (tel.has("level") && !tel.isNull("level")) tel.optInt("level", 0) else 0
+    val lowLevel = levelVal in 1 until 20
+
+    val dtOk = !ac.dt || lowLevel || tel.optBoolean("dtDone", false) || tel.optString("daTauQuest", "").contains("(Xong)")
     val pbOk = !ac.pb || tel.optBoolean("pbDone", false)
 
     val knbCap = ac.knbMua.coerceIn(0, 1000)
     val knbRemNull = !tel.has("knbRem") || tel.isNull("knbRem")
     val knbRemZero = !knbRemNull && tel.optInt("knbRem", 1) == 0
-    val goldLow = tel.has("goldNow") && !tel.isNull("goldNow") && tel.optLong("goldNow", Long.MAX_VALUE) < 10_000L
-    val knbOk = knbCap == 0 || tel.optInt("knbDone", 0) >= knbCap || knbRemZero || goldLow
+    val hasAffordableField = tel.has("knbAffordable") && !tel.isNull("knbAffordable")
+    val settledForAffordable = tel.optBoolean("knbSynced", false) || (nowMs - startedAt) >= 120_000L
+    val cantAffordSynced = if (hasAffordableField) {
+        tel.optInt("knbAffordable", 0) <= 0 && settledForAffordable
+    } else {
+        tel.has("goldNow") && !tel.isNull("goldNow") && tel.optLong("goldNow", Long.MAX_VALUE) < 10_000L
+    }
+    val knbOk = knbCap == 0 ||
+        lowLevel ||
+        tel.optBoolean("knbFlagDone", false) ||
+        tel.optInt("knbDone", 0) >= knbCap ||
+        knbRemZero ||
+        cantAffordSynced
 
     val needsDhb = ac.doiNguyenLieu.any { normNoAccent(it).contains("dai hong bao") }
-    val dhbExchangedOk = !needsDhb || tel.optInt("dhbDone", 0) >= 1 || tel.optString("daiHongBao", "").startsWith("1/")
+    val dhbExchangedOk = !needsDhb ||
+        tel.optInt("dhbDone", 0) >= 1 ||
+        tel.optBoolean("evAllDone", false) ||
+        tel.optBoolean("dhbUnavailable", false) ||
+        tel.optString("daiHongBao", "").startsWith("1/")
     val dhbOpenedOk = !ac.dungDaiHongBao || tel.optInt("dhbInBag", 0) == 0
 
     val waitingFor = mutableListOf<String>()
