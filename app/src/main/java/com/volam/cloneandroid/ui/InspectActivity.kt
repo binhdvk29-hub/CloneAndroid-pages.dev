@@ -257,6 +257,7 @@ class InspectActivity : Activity() {
             cleanupInspectStorage()
             notifyClosed(snap)
             finish()
+            mainHandler.postDelayed({ android.os.Process.killProcess(android.os.Process.myPid()) }, 350L)
         }
     }
 
@@ -290,8 +291,22 @@ class InspectActivity : Activity() {
             notifyClosed("")
         }
         mainHandler.removeCallbacksAndMessages(null)
-        webView?.destroy()
+        webView?.let { wv ->
+            try {
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                wv.clearCache(false)
+                wv.removeAllViews()
+                wv.destroy()
+            } catch (_: Throwable) {}
+        }
         webView = null
         super.onDestroy()
+        if (isFinishing) {
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                { android.os.Process.killProcess(android.os.Process.myPid()) },
+                350L
+            )
+        }
     }
 }

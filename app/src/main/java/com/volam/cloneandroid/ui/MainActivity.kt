@@ -11,6 +11,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.ViewGroup
@@ -26,7 +28,9 @@ import com.volam.cloneandroid.core.CoordinatorService
 
 class MainActivity : Activity() {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var webView: WebView? = null
+    private var bgReleaseRunnable: Runnable? = null
 
     private val exitReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -82,7 +86,12 @@ class MainActivity : Activity() {
         }
 
         ContextCompat.startForegroundService(this, Intent(this, CoordinatorService::class.java))
+        attachDashboardWebView()
+    }
 
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun attachDashboardWebView() {
+        if (webView != null) return
         val wv = WebView(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -90,6 +99,7 @@ class MainActivity : Activity() {
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.databaseEnabled = false
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
@@ -135,15 +145,50 @@ class MainActivity : Activity() {
         wv.postDelayed({ wv.loadUrl("http://127.0.0.1:$port") }, 300L)
     }
 
+    private fun releaseDashboardWebView() {
+        val wv = webView ?: return
+        webView = null
+        try {
+            wv.evaluateJavascript("(function(){try{if(window.__es)window.__es.close();}catch(e){}})();", null)
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            wv.clearCache(false)
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.removeAllViews()
+            wv.destroy()
+        } catch (_: Throwable) {}
+        System.gc()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        bgReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        bgReleaseRunnable = null
+        if (webView == null) {
+            attachDashboardWebView()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            bgReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+            val r = Runnable { releaseDashboardWebView() }
+            bgReleaseRunnable = r
+            mainHandler.postDelayed(r, 10_000L)
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         moveTaskToBack(true)
     }
 
     override fun onDestroy() {
+        bgReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        bgReleaseRunnable = null
         try { unregisterReceiver(exitReceiver) } catch (_: Throwable) {}
-        webView?.destroy()
-        webView = null
+        releaseDashboardWebView()
         super.onDestroy()
     }
 }

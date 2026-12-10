@@ -2,6 +2,7 @@ package com.volam.cloneandroid.worker
 
 import android.annotation.SuppressLint
 import android.app.Service
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -24,8 +25,10 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.Profile
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.DEFAULT_GAME_URL
@@ -45,72 +48,59 @@ open class BaseSlotWorkerService : Service() {
             Base64.DEFAULT
         )
         private val EMPTY_BYTES = ByteArray(0)
-        private val IMAGE_EXT_REGEX = Regex(".*\\.(png|jpe?g|gif|webp|ico|bmp|svg)(\\?.*)?$", RegexOption.IGNORE_CASE)
-        private val MEDIA_FONT_EXT_REGEX = Regex(".*\\.(mp3|ogg|wav|m4a|aac|woff2?|ttf|otf)(\\?.*)?$", RegexOption.IGNORE_CASE)
+        private val IMAGE_EXT_REGEX = Regex(".*\\.(png|jpe?g|gif|webp|avif|ico|bmp|svg)(\\?.*)?$", RegexOption.IGNORE_CASE)
+        private val MEDIA_FONT_EXT_REGEX = Regex(".*\\.(mp3|ogg|wav|m4a|aac|mp4|webm|woff2?|ttf|otf)(\\?.*)?$", RegexOption.IGNORE_CASE)
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val asyncCounter = AtomicInteger(1)
-    private val pendingAsync = ConcurrentHashMap<Int, (String) -> Unit>()
+    private inner class AccountSession(val accountId: String) {
+        var username: String = ""
+        var password: String = ""
+        var charName: String = ""
+        var role: String = "CLONE"
+        var gameUrl: String = DEFAULT_GAME_URL
+        var useMultiProfile: Boolean = true
+        var autoConfig: AutoConfig = AutoConfig()
+        var sessionSnapshot: JSONObject? = null
+        var tabIndex: Int = 0
+        var fpsMs: Int = 150
+        var blockAssets: Boolean = true
+        var lightCanvas: Boolean = true
+        var softReloadMin: Int = 60
 
-    private var replyTo: Messenger? = null
-    private var webView: WebView? = null
+        var webView: WebView? = null
+        var profile: Profile? = null
 
-    private var accountId: String = ""
-    private var username: String = ""
-    private var password: String = ""
-    private var charName: String = ""
-    private var role: String = "CLONE"
-    private var gameUrl: String = DEFAULT_GAME_URL
-    private var proxyUrl: String = ""
-    private var proxyUser: String = ""
-    private var proxyPass: String = ""
-    private var autoConfig: AutoConfig = AutoConfig()
-    private var sessionSnapshot: JSONObject? = null
-    private var tabIndex: Int = 0
-    private var fpsMs: Int = 130
-    private var blockAssets: Boolean = true
-    private var lightCanvas: Boolean = true
-    private var softReloadMin: Int = 90
+        var currentStatus: String = "STOPPED"
+        var currentPhase: String = "OFFLINE"
+        var autoInstalled: Boolean = false
+        var lastAutoPushAt: Long = 0L
+        var lastReloadAt: Long = 0L
+        var lastSnapshotAt: Long = 0L
+        var loadingSince: Long = 0L
+        var lastStuckReloadAt: Long = 0L
+        var isActive: Boolean = false
+        var pollBusy: Boolean = false
+        var transferBusy: Boolean = false
 
-    private var currentStatus: String = "STOPPED"
-    private var currentPhase: String = "OFFLINE"
-    private var autoInstalled: Boolean = false
-    private var lastAutoPushAt: Long = 0L
-    private var lastReloadAt: Long = 0L
-    private var lastSnapshotAt: Long = 0L
-    private var loadingSince: Long = 0L
-    private var lastStuckReloadAt: Long = 0L
-    private var isActive: Boolean = false
-    private var pollBusy: Boolean = false
-    private var transferBusy: Boolean = false
-
-    private val pollRunnable = object : Runnable {
-        override fun run() {
-            if (!isActive) return
-            runPollStep()
-            mainHandler.postDelayed(this, 2500L)
+        val pollRunnable: Runnable = object : Runnable {
+            override fun run() {
+                if (!isActive) return
+                runPollStep(this@AccountSession)
+                mainHandler.postDelayed(this, 2500L)
+            }
         }
+
+        fun cookieManager(): CookieManager = profile?.cookieManager ?: CookieManager.getInstance()
+        fun webStorage(): WebStorage = profile?.webStorage ?: WebStorage.getInstance()
     }
 
-    private class IncomingHandler(service: BaseSlotWorkerService) : Handler(Looper.getMainLooper()) {
-        private val ref = WeakReference(service)
-        override fun handleMessage(msg: Message) {
-            ref.get()?.handleCommand(msg)
-        }
-    }
-
-    private val incomingMessenger = Messenger(IncomingHandler(this))
-
-    override fun onBind(intent: Intent?): IBinder = incomingMessenger.binder
-
-    private inner class AndroidHostBridge {
+    private inner class AndroidHostBridge(private val session: AccountSession) {
         @JavascriptInterface
         fun emit(payloadJson: String) {
             mainHandler.post {
-                if (!isActive) return@post
+                if (!session.isActive) return@post
                 sendEvent(SlotProtocol.EVT_BRIDGE_MSG, Bundle().apply {
-                    putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                    putString(SlotProtocol.KEY_ACCOUNT_ID, session.accountId)
                     putString(SlotProtocol.KEY_PAYLOAD, payloadJson)
                 })
             }
@@ -123,37 +113,70 @@ open class BaseSlotWorkerService : Service() {
         }
     }
 
+    private class IncomingHandler(service: BaseSlotWorkerService) : Handler(Looper.getMainLooper()) {
+        private val ref = WeakReference(service)
+        override fun handleMessage(msg: Message) {
+            ref.get()?.handleCommand(msg)
+        }
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val asyncCounter = AtomicInteger(1)
+    private val pendingAsync = ConcurrentHashMap<Int, (String) -> Unit>()
+    private val sessions = ConcurrentHashMap<String, AccountSession>()
+    private val incomingMessenger = Messenger(IncomingHandler(this))
+
+    private var replyTo: Messenger? = null
+    private var appliedProxyUrl: String? = null
+    private var proxyUser: String = ""
+    private var proxyPass: String = ""
+
+    override fun onBind(intent: Intent?): IBinder = incomingMessenger.binder
+
+    private fun resolveSession(accountId: String): AccountSession? {
+        if (accountId.isNotEmpty()) return sessions[accountId]
+        return sessions.values.firstOrNull()
+    }
+
     private fun handleCommand(msg: Message) {
         if (msg.replyTo != null) {
             replyTo = msg.replyTo
         }
         val b = msg.data
+        val accId = b.getString(SlotProtocol.KEY_ACCOUNT_ID, "")
         when (msg.what) {
             SlotProtocol.CMD_REGISTER_CLIENT -> {}
             SlotProtocol.CMD_START -> startSession(b)
             SlotProtocol.CMD_STOP -> stopSession(
+                session = resolveSession(accId),
                 gracefulLogout = b.getBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, false),
-                requestId = b.getString(SlotProtocol.KEY_REQUEST_ID, "")
+                requestId = b.getString(SlotProtocol.KEY_REQUEST_ID, ""),
+                fallbackAccountId = accId
             )
             SlotProtocol.CMD_PUSH_AUTO -> {
+                val sess = resolveSession(accId) ?: return
                 val acStr = b.getString(SlotProtocol.KEY_AUTO_CONFIG, "")
                 val imm = b.getBoolean(SlotProtocol.KEY_IMMEDIATE, true)
                 if (acStr.isNotEmpty()) {
                     try {
-                        autoConfig = AutoConfig.fromJson(JSONObject(acStr), role)
+                        sess.autoConfig = AutoConfig.fromJson(JSONObject(acStr), sess.role)
                     } catch (_: Exception) {}
                 }
-                pushAutoToPage(imm)
+                pushAutoToPage(sess, imm)
             }
-            SlotProtocol.CMD_RUN_TRANSFER -> runTransfer(b)
-            SlotProtocol.CMD_RUN_CLAIM_MAIL -> runClaimMail(b.getString(SlotProtocol.KEY_REQUEST_ID, ""))
-            SlotProtocol.CMD_SCAN_CHAR_NAME -> runScanCharName(b.getString(SlotProtocol.KEY_REQUEST_ID, ""))
-            SlotProtocol.CMD_FREE_RAM -> freeRamNow()
-            SlotProtocol.CMD_EXPORT_INSPECT_SESSION -> exportInspectSession(b.getString(SlotProtocol.KEY_REQUEST_ID, ""))
+            SlotProtocol.CMD_RUN_TRANSFER -> runTransfer(resolveSession(accId), b)
+            SlotProtocol.CMD_RUN_CLAIM_MAIL -> runClaimMail(resolveSession(accId), accId, b.getString(SlotProtocol.KEY_REQUEST_ID, ""))
+            SlotProtocol.CMD_SCAN_CHAR_NAME -> runScanCharName(resolveSession(accId), accId, b.getString(SlotProtocol.KEY_REQUEST_ID, ""))
+            SlotProtocol.CMD_FREE_RAM -> freeRamNow(accId)
+            SlotProtocol.CMD_EXPORT_INSPECT_SESSION -> exportInspectSession(resolveSession(accId), accId, b.getString(SlotProtocol.KEY_REQUEST_ID, ""))
             SlotProtocol.CMD_KILL_PROCESS -> {
-                isActive = false
                 mainHandler.removeCallbacksAndMessages(null)
-                destroyWebView()
+                pendingAsync.clear()
+                sessions.values.toList().forEach { sess ->
+                    sess.isActive = false
+                    destroyWebView(sess)
+                }
+                sessions.clear()
                 stopSelf()
                 Process.killProcess(Process.myPid())
             }
@@ -161,64 +184,76 @@ open class BaseSlotWorkerService : Service() {
     }
 
     private fun startSession(b: Bundle) {
-        isActive = true
-        autoInstalled = false
-        pollBusy = false
-        transferBusy = false
+        val accId = b.getString(SlotProtocol.KEY_ACCOUNT_ID, "")
+        if (accId.isBlank()) return
 
-        accountId = b.getString(SlotProtocol.KEY_ACCOUNT_ID, "")
-        username = b.getString(SlotProtocol.KEY_USERNAME, "")
-        password = b.getString(SlotProtocol.KEY_PASSWORD, "")
-        charName = b.getString(SlotProtocol.KEY_CHAR_NAME, "")
-        role = b.getString(SlotProtocol.KEY_ROLE, "CLONE")
-        gameUrl = b.getString(SlotProtocol.KEY_GAME_URL, DEFAULT_GAME_URL).ifBlank { DEFAULT_GAME_URL }
-        proxyUrl = b.getString(SlotProtocol.KEY_PROXY_URL, "")
+        val sess = sessions.computeIfAbsent(accId) { AccountSession(it) }
+        sess.isActive = true
+        sess.autoInstalled = false
+        sess.pollBusy = false
+        sess.transferBusy = false
+        mainHandler.removeCallbacks(sess.pollRunnable)
+
+        sess.username = b.getString(SlotProtocol.KEY_USERNAME, "")
+        sess.password = b.getString(SlotProtocol.KEY_PASSWORD, "")
+        sess.charName = b.getString(SlotProtocol.KEY_CHAR_NAME, "")
+        sess.role = b.getString(SlotProtocol.KEY_ROLE, "CLONE")
+        sess.gameUrl = b.getString(SlotProtocol.KEY_GAME_URL, DEFAULT_GAME_URL).ifBlank { DEFAULT_GAME_URL }
+        sess.useMultiProfile = b.getBoolean(SlotProtocol.KEY_USE_MULTI_PROFILE, true)
+        sess.tabIndex = b.getInt(SlotProtocol.KEY_TAB_INDEX, 0)
+        sess.fpsMs = b.getInt(SlotProtocol.KEY_FPS_MS, 150)
+        sess.blockAssets = b.getBoolean(SlotProtocol.KEY_BLOCK_ASSETS, true)
+        sess.lightCanvas = b.getBoolean(SlotProtocol.KEY_LIGHT_CANVAS, true)
+        sess.softReloadMin = b.getInt(SlotProtocol.KEY_SOFT_RELOAD_MIN, 60).coerceIn(30, 1440)
+
+        val targetProxyUrl = b.getString(SlotProtocol.KEY_PROXY_URL, "")
         proxyUser = b.getString(SlotProtocol.KEY_PROXY_USER, "")
         proxyPass = b.getString(SlotProtocol.KEY_PROXY_PASS, "")
-        tabIndex = b.getInt(SlotProtocol.KEY_TAB_INDEX, 0)
-        fpsMs = b.getInt(SlotProtocol.KEY_FPS_MS, 130)
-        blockAssets = b.getBoolean(SlotProtocol.KEY_BLOCK_ASSETS, true)
-        lightCanvas = b.getBoolean(SlotProtocol.KEY_LIGHT_CANVAS, true)
-        softReloadMin = b.getInt(SlotProtocol.KEY_SOFT_RELOAD_MIN, 90).coerceIn(30, 1440)
 
         val acStr = b.getString(SlotProtocol.KEY_AUTO_CONFIG, "")
-        autoConfig = try {
-            if (acStr.isNotEmpty()) AutoConfig.fromJson(JSONObject(acStr), role) else AutoConfig.defaultForRole(role)
+        sess.autoConfig = try {
+            if (acStr.isNotEmpty()) AutoConfig.fromJson(JSONObject(acStr), sess.role) else AutoConfig.defaultForRole(sess.role)
         } catch (_: Exception) {
-            AutoConfig.defaultForRole(role)
+            AutoConfig.defaultForRole(sess.role)
         }
 
         val snapStr = b.getString(SlotProtocol.KEY_SNAPSHOT, "")
-        sessionSnapshot = try {
+        sess.sessionSnapshot = try {
             if (snapStr.isNotEmpty()) JSONObject(snapStr) else null
         } catch (_: Exception) {
             null
         }
 
-        currentStatus = "LOGGING_IN"
-        currentPhase = "NAVIGATING"
-        lastReloadAt = System.currentTimeMillis()
-        lastSnapshotAt = System.currentTimeMillis()
-        loadingSince = System.currentTimeMillis()
-        lastStuckReloadAt = 0L
+        sess.currentStatus = "LOGGING_IN"
+        sess.currentPhase = "NAVIGATING"
+        sess.lastReloadAt = System.currentTimeMillis()
+        sess.lastSnapshotAt = System.currentTimeMillis()
+        sess.loadingSince = System.currentTimeMillis()
+        sess.lastStuckReloadAt = 0L
 
-        applyProxyAndLaunch()
+        applyProxyAndLaunch(sess, targetProxyUrl)
     }
 
-    private fun applyProxyAndLaunch() {
+    private fun applyProxyAndLaunch(sess: AccountSession, targetProxyUrl: String) {
         val afterProxy = Runnable {
-            if (!isActive) return@Runnable
-            createAndLoadWebView()
-            mainHandler.removeCallbacks(pollRunnable)
-            mainHandler.postDelayed(pollRunnable, 1800L)
+            appliedProxyUrl = targetProxyUrl
+            if (!sess.isActive) return@Runnable
+            createAndLoadWebView(sess)
+            mainHandler.removeCallbacks(sess.pollRunnable)
+            mainHandler.postDelayed(sess.pollRunnable, 1800L)
+        }
+
+        if (appliedProxyUrl == targetProxyUrl) {
+            afterProxy.run()
+            return
         }
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             val ctrl = ProxyController.getInstance()
             val exec = java.util.concurrent.Executor { r -> mainHandler.post(r) }
-            if (proxyUrl.isNotEmpty()) {
+            if (targetProxyUrl.isNotEmpty()) {
                 val cfg = ProxyConfig.Builder()
-                    .addProxyRule(proxyUrl)
+                    .addProxyRule(targetProxyUrl)
                     .addBypassRule("127.0.0.1")
                     .addBypassRule("localhost")
                     .build()
@@ -232,23 +267,42 @@ open class BaseSlotWorkerService : Service() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createAndLoadWebView() {
-        destroyWebView()
-        clearBrowserDataSync()
+    private fun createAndLoadWebView(sess: AccountSession) {
+        destroyWebView(sess)
 
         val wv = WebView(applicationContext)
+        if (sess.useMultiProfile && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            try {
+                val safeId = sess.accountId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48)
+                WebViewCompat.setProfile(wv, "acc_$safeId")
+                sess.profile = WebViewCompat.getProfile(wv)
+            } catch (_: Throwable) {
+                sess.profile = null
+            }
+        } else {
+            sess.profile = null
+        }
+
+        clearBrowserDataSync(sess)
+
+        // Smallest functional headless layout cuts layer/compositor bitmap RAM dramatically
         wv.setLayerType(View.LAYER_TYPE_NONE, null)
-        wv.layout(0, 0, 360, 640)
+        wv.layout(0, 0, 320, 480)
+        wv.setInitialScale(100)
 
         val ws = wv.settings
         ws.javaScriptEnabled = true
         ws.domStorageEnabled = true
-        ws.databaseEnabled = true
+        ws.databaseEnabled = false
         ws.mediaPlaybackRequiresUserGesture = true
+        ws.setSupportZoom(false)
+        ws.builtInZoomControls = false
+        ws.allowFileAccess = false
+        ws.allowContentAccess = false
         ws.useWideViewPort = true
         ws.loadWithOverviewMode = true
         ws.cacheMode = WebSettings.LOAD_DEFAULT
-        if (blockAssets) {
+        if (sess.blockAssets) {
             ws.loadsImagesAutomatically = false
             ws.blockNetworkImage = true
         } else {
@@ -256,11 +310,11 @@ open class BaseSlotWorkerService : Service() {
             ws.blockNetworkImage = false
         }
 
-        val cm = CookieManager.getInstance()
+        val cm = sess.cookieManager()
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(wv, true)
 
-        wv.addJavascriptInterface(AndroidHostBridge(), "__androidHost")
+        wv.addJavascriptInterface(AndroidHostBridge(sess), "__androidHost")
         wv.webChromeClient = object : WebChromeClient() {
             override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                 result?.confirm()
@@ -275,7 +329,7 @@ open class BaseSlotWorkerService : Service() {
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                if (!blockAssets || request == null) return super.shouldInterceptRequest(view, request)
+                if (!sess.blockAssets || request == null) return super.shouldInterceptRequest(view, request)
                 val urlStr = request.url?.toString() ?: return null
                 if (urlStr.startsWith("data:") || urlStr.startsWith("blob:")) return null
                 if (IMAGE_EXT_REGEX.matches(urlStr)) {
@@ -290,11 +344,11 @@ open class BaseSlotWorkerService : Service() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 val preload = JsScripts.buildPreloadScript(
-                    tabIndex = tabIndex,
-                    accountId = accountId,
-                    fpsHeadlessMs = fpsMs,
-                    disableCanvasRender = lightCanvas,
-                    sessionSnapshot = sessionSnapshot
+                    tabIndex = sess.tabIndex,
+                    accountId = sess.accountId,
+                    fpsHeadlessMs = sess.fpsMs,
+                    disableCanvasRender = sess.lightCanvas,
+                    sessionSnapshot = sess.sessionSnapshot
                 )
                 view?.evaluateJavascript(preload, null)
             }
@@ -302,11 +356,11 @@ open class BaseSlotWorkerService : Service() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 val preload = JsScripts.buildPreloadScript(
-                    tabIndex = tabIndex,
-                    accountId = accountId,
-                    fpsHeadlessMs = fpsMs,
-                    disableCanvasRender = lightCanvas,
-                    sessionSnapshot = sessionSnapshot
+                    tabIndex = sess.tabIndex,
+                    accountId = sess.accountId,
+                    fpsHeadlessMs = sess.fpsMs,
+                    disableCanvasRender = sess.lightCanvas,
+                    sessionSnapshot = sess.sessionSnapshot
                 )
                 view?.evaluateJavascript(preload, null)
             }
@@ -325,13 +379,13 @@ open class BaseSlotWorkerService : Service() {
             }
         }
 
-        webView = wv
-        wv.loadUrl(gameUrl)
+        sess.webView = wv
+        wv.loadUrl(sess.gameUrl)
     }
 
-    private fun evalAsyncJs(script: String, timeoutMs: Long = 10_000L, onDone: (JSONObject?) -> Unit) {
-        val wv = webView
-        if (wv == null || !isActive) {
+    private fun evalAsyncJs(sess: AccountSession, script: String, timeoutMs: Long = 10_000L, onDone: (JSONObject?) -> Unit) {
+        val wv = sess.webView
+        if (wv == null || !sess.isActive) {
             onDone(null)
             return
         }
@@ -369,21 +423,21 @@ open class BaseSlotWorkerService : Service() {
         wv.evaluateJavascript(wrapper, null)
     }
 
-    private fun runPollStep() {
-        val wv = webView ?: return
-        if (!isActive || pollBusy) return
-        pollBusy = true
+    private fun runPollStep(sess: AccountSession) {
+        val wv = sess.webView ?: return
+        if (!sess.isActive || sess.pollBusy) return
+        sess.pollBusy = true
 
-        val probeScript = JsScripts.buildLoginAndProbeScript(username, password, charName)
-        evalAsyncJs(probeScript, 8000L) { wrap ->
+        val probeScript = JsScripts.buildLoginAndProbeScript(sess.username, sess.password, sess.charName)
+        evalAsyncJs(sess, probeScript, 8000L) { wrap ->
             try {
-                if (!isActive) return@evalAsyncJs
+                if (!sess.isActive) return@evalAsyncJs
                 val probe = wrap?.optJSONObject("result") ?: return@evalAsyncJs
                 val phase = probe.optString("phase", "")
                 val action = probe.optString("action", "")
                 val loginErr = probe.optString("loginError", "")
                 val detChar = probe.optString("charName", "")
-                if (detChar.isNotEmpty()) charName = detChar
+                if (detChar.isNotEmpty()) sess.charName = detChar
                 val gold = probe.optLong("gold", 0L)
                 val knb = probe.optLong("knb", 0L)
                 val mapName = probe.optString("mapName", "")
@@ -391,52 +445,52 @@ open class BaseSlotWorkerService : Service() {
 
                 val now = System.currentTimeMillis()
                 if (phase == "IN_GAME") {
-                    currentStatus = "RUNNING"
-                    currentPhase = "IN_GAME"
-                    loadingSince = 0L
+                    sess.currentStatus = "RUNNING"
+                    sess.currentPhase = "IN_GAME"
+                    sess.loadingSince = 0L
 
                     val verOk = autoState != null && autoState != JSONObject.NULL
-                    if (!autoInstalled || !verOk) {
+                    if (!sess.autoInstalled || !verOk) {
                         val autoScript = JsScripts.buildAutoPilotInjectScript(
                             context = applicationContext,
-                            tabIndex = tabIndex,
-                            autoConfig = autoConfig,
+                            tabIndex = sess.tabIndex,
+                            autoConfig = sess.autoConfig,
                             touchMs = 0L,
                             immediate = true
                         )
                         wv.evaluateJavascript(autoScript, null)
-                        autoInstalled = true
-                        lastAutoPushAt = now
-                    } else if (now - lastAutoPushAt > 45_000L) {
-                        pushAutoToPage(false)
+                        sess.autoInstalled = true
+                        sess.lastAutoPushAt = now
+                    } else if (now - sess.lastAutoPushAt > 45_000L) {
+                        pushAutoToPage(sess, false)
                     }
 
-                    if (now - lastSnapshotAt >= 55_000L) {
-                        lastSnapshotAt = now
+                    if (now - sess.lastSnapshotAt >= 55_000L) {
+                        sess.lastSnapshotAt = now
                         wv.evaluateJavascript("(function(){return window.__pcSnapshotStorage?window.__pcSnapshotStorage():null;})();") { raw ->
-                            saveSnapshotFromEval(raw)
+                            saveSnapshotFromEval(sess, raw)
                         }
                     }
                 } else {
-                    if (currentStatus == "RUNNING") {
-                        currentStatus = "LOGGING_IN"
-                        autoInstalled = false
+                    if (sess.currentStatus == "RUNNING") {
+                        sess.currentStatus = "LOGGING_IN"
+                        sess.autoInstalled = false
                     }
-                    currentPhase = phase.ifBlank { currentPhase }
+                    sess.currentPhase = phase.ifBlank { sess.currentPhase }
                     if (phase == "LOADING") {
-                        if (loadingSince == 0L) loadingSince = now
-                        if (now - loadingSince >= 45_000L && now - lastStuckReloadAt >= 45_000L) {
-                            lastStuckReloadAt = now
-                            loadingSince = now
-                            autoInstalled = false
+                        if (sess.loadingSince == 0L) sess.loadingSince = now
+                        if (now - sess.loadingSince >= 45_000L && now - sess.lastStuckReloadAt >= 45_000L) {
+                            sess.lastStuckReloadAt = now
+                            sess.loadingSince = now
+                            sess.autoInstalled = false
                             wv.reload()
                         }
                     } else {
-                        loadingSince = 0L
+                        sess.loadingSince = 0L
                     }
                 }
 
-                // Read JS heap estimate + runtime memory
+                // Read JS heap estimate
                 wv.evaluateJavascript(
                     "(function(){try{var p=window.performance&&performance.memory;return p?Math.round((p.usedJSHeapSize/1048576)*10)/10:0;}catch(e){return 0;}})();"
                 ) { heapStr ->
@@ -447,9 +501,9 @@ open class BaseSlotWorkerService : Service() {
                     }
 
                     sendEvent(SlotProtocol.EVT_STATUS, Bundle().apply {
-                        putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
-                        putString(SlotProtocol.KEY_STATUS, currentStatus)
-                        putString(SlotProtocol.KEY_PHASE, currentPhase)
+                        putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
+                        putString(SlotProtocol.KEY_STATUS, sess.currentStatus)
+                        putString(SlotProtocol.KEY_PHASE, sess.currentPhase)
                         putString(SlotProtocol.KEY_ERROR, if (phase == "IN_GAME") "" else loginErr)
                         putString(SlotProtocol.KEY_CHAR_NAME, detChar)
                         putLong(SlotProtocol.KEY_GOLD, gold)
@@ -459,62 +513,63 @@ open class BaseSlotWorkerService : Service() {
                             putString(SlotProtocol.KEY_ACTION_STATUS, action)
                         }
                         putDouble(SlotProtocol.KEY_HEAP_MB, heapFinal)
-                        putBoolean(SlotProtocol.KEY_AUTO_INSTALLED, autoInstalled)
+                        putBoolean(SlotProtocol.KEY_AUTO_INSTALLED, sess.autoInstalled)
                     })
                 }
 
-                // Soft reload guard
-                val reloadMs = softReloadMin * 60_000L
-                if (lastReloadAt > 0L && (now - lastReloadAt) >= reloadMs) {
-                    lastReloadAt = now
+                // Soft reload guard to reset accumulated Chromium caches
+                val reloadMs = sess.softReloadMin * 60_000L
+                if (sess.lastReloadAt > 0L && (now - sess.lastReloadAt) >= reloadMs) {
+                    sess.lastReloadAt = now
                     wv.evaluateJavascript("(function(){return window.__pcSnapshotStorage?window.__pcSnapshotStorage():null;})();") { raw ->
-                        saveSnapshotFromEval(raw)
-                        autoInstalled = false
+                        saveSnapshotFromEval(sess, raw)
+                        sess.autoInstalled = false
                         wv.clearCache(false)
                         wv.reload()
                     }
                 }
             } finally {
-                pollBusy = false
+                sess.pollBusy = false
             }
         }
     }
 
-    private fun saveSnapshotFromEval(raw: String?) {
+    private fun saveSnapshotFromEval(sess: AccountSession, raw: String?) {
         val clean = raw?.trim() ?: return
         if (clean.isEmpty() || clean == "null" || clean == "undefined") return
         try {
             val obj = JSONObject(clean)
-            sessionSnapshot = obj
+            sess.sessionSnapshot = obj
             sendEvent(SlotProtocol.EVT_SNAPSHOT, Bundle().apply {
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
                 putString(SlotProtocol.KEY_SNAPSHOT, obj.toString())
             })
         } catch (_: Exception) {}
     }
 
-    private fun pushAutoToPage(immediate: Boolean) {
-        val wv = webView ?: return
-        if (!isActive || currentStatus != "RUNNING") return
-        val script = JsScripts.buildPushAutoConfigScript(autoConfig, 0L, immediate)
+    private fun pushAutoToPage(sess: AccountSession, immediate: Boolean) {
+        val wv = sess.webView ?: return
+        if (!sess.isActive || sess.currentStatus != "RUNNING") return
+        val script = JsScripts.buildPushAutoConfigScript(sess.autoConfig, 0L, immediate)
         wv.evaluateJavascript(script, null)
-        lastAutoPushAt = System.currentTimeMillis()
+        sess.lastAutoPushAt = System.currentTimeMillis()
     }
 
-    private fun runTransfer(b: Bundle) {
+    private fun runTransfer(sess: AccountSession?, b: Bundle) {
         val reqId = b.getString(SlotProtocol.KEY_REQUEST_ID, "")
         val targetMainChar = b.getString(SlotProtocol.KEY_TARGET_MAIN_CHAR, "")
         val tcStr = b.getString(SlotProtocol.KEY_TRANSFER_CONFIG, "")
+        val fallbackAccId = b.getString(SlotProtocol.KEY_ACCOUNT_ID, "")
         val tc = try {
             if (tcStr.isNotEmpty()) TransferConfig.fromJson(JSONObject(tcStr)) else TransferConfig()
         } catch (_: Exception) {
             TransferConfig()
         }
 
-        if (!isActive || webView == null || currentStatus != "RUNNING") {
+        if (sess == null || !sess.isActive || sess.webView == null || sess.currentStatus != "RUNNING") {
             sendEvent(SlotProtocol.EVT_TRANSFER_RESULT, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess?.accountId ?: fallbackAccId)
                 putString(SlotProtocol.KEY_PAYLOAD, JSONObject().apply {
                     put("ok", false)
                     put("error", "Tài khoản chưa sẵn sàng trong game")
@@ -522,10 +577,10 @@ open class BaseSlotWorkerService : Service() {
             })
             return
         }
-        if (transferBusy) {
+        if (sess.transferBusy) {
             sendEvent(SlotProtocol.EVT_TRANSFER_RESULT, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
                 putString(SlotProtocol.KEY_PAYLOAD, JSONObject().apply {
                     put("ok", false)
                     put("error", "Đang thực hiện dồn thư trên tab này...")
@@ -533,18 +588,18 @@ open class BaseSlotWorkerService : Service() {
             })
             return
         }
-        transferBusy = true
+        sess.transferBusy = true
 
-        val isMain = role == "MAIN"
+        val isMain = sess.role == "MAIN"
         if (isMain) {
-            evalAsyncJs(JsScripts.buildMainClaimMailScript(), 12_000L) { claimWrap ->
+            evalAsyncJs(sess, JsScripts.buildMainClaimMailScript(), 12_000L) { claimWrap ->
                 val claimRes = claimWrap?.optJSONObject("result")
                 val claimed = claimRes?.optInt("claimed", 0) ?: 0
                 if (targetMainChar.isEmpty()) {
-                    transferBusy = false
+                    sess.transferBusy = false
                     sendEvent(SlotProtocol.EVT_TRANSFER_RESULT, Bundle().apply {
                         putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                        putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                        putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
                         putString(SlotProtocol.KEY_PAYLOAD, JSONObject().apply {
                             put("ok", true)
                             put("claimed", claimed)
@@ -556,15 +611,16 @@ open class BaseSlotWorkerService : Service() {
                     return@evalAsyncJs
                 }
                 mainHandler.postDelayed({
-                    runSendMailBatchLoop(reqId, targetMainChar, tc, claimed, 0, 0L, 0, -1L, null)
+                    runSendMailBatchLoop(sess, reqId, targetMainChar, tc, claimed, 0, 0L, 0, -1L, null)
                 }, 800L)
             }
         } else {
-            runSendMailBatchLoop(reqId, targetMainChar, tc, 0, 0, 0L, 0, -1L, null)
+            runSendMailBatchLoop(sess, reqId, targetMainChar, tc, 0, 0, 0L, 0, -1L, null)
         }
     }
 
     private fun runSendMailBatchLoop(
+        sess: AccountSession,
         reqId: String,
         targetChar: String,
         tc: TransferConfig,
@@ -575,9 +631,9 @@ open class BaseSlotWorkerService : Service() {
         knbAfter: Long,
         lastErr: String?
     ) {
-        if (!isActive || batchIdx >= 5) {
-            transferBusy = false
-            sendTransferFinal(reqId, claimed, accKnb, accItems, knbAfter, lastErr)
+        if (!sess.isActive || batchIdx >= 5) {
+            sess.transferBusy = false
+            sendTransferFinal(sess.accountId, reqId, claimed, accKnb, accItems, knbAfter, lastErr)
             return
         }
         val script = JsScripts.buildCloneSendMailScript(
@@ -585,20 +641,20 @@ open class BaseSlotWorkerService : Service() {
             keepKnb = tc.keepKnb,
             sendKnbThreshold = tc.sendKnbThreshold,
             categories = tc.categories,
-            note = "Android Funnel - $username"
+            note = "Android Funnel - ${sess.username}"
         )
-        evalAsyncJs(script, 15_000L) { wrap ->
+        evalAsyncJs(sess, script, 15_000L) { wrap ->
             val res = wrap?.optJSONObject("result")
             if (res == null || !res.optBoolean("ok", false)) {
-                transferBusy = false
+                sess.transferBusy = false
                 val err = res?.optString("error", "") ?: wrap?.optString("error", "") ?: "Gửi thư thất bại"
-                sendTransferFinal(reqId, claimed, accKnb, accItems, knbAfter, err)
+                sendTransferFinal(sess.accountId, reqId, claimed, accKnb, accItems, knbAfter, err)
                 return@evalAsyncJs
             }
             if (res.optBoolean("skipped", false)) {
-                transferBusy = false
+                sess.transferBusy = false
                 val ka = if (res.has("knbAfter")) res.optLong("knbAfter", knbAfter) else knbAfter
-                sendTransferFinal(reqId, claimed, accKnb, accItems, ka, null)
+                sendTransferFinal(sess.accountId, reqId, claimed, accKnb, accItems, ka, null)
                 return@evalAsyncJs
             }
             val sKnb = res.optLong("sentKnb", 0L)
@@ -607,17 +663,18 @@ open class BaseSlotWorkerService : Service() {
             val newKnb = accKnb + sKnb
             val newItems = accItems + sItems
             if (sItems < 10) {
-                transferBusy = false
-                sendTransferFinal(reqId, claimed, newKnb, newItems, ka, null)
+                sess.transferBusy = false
+                sendTransferFinal(sess.accountId, reqId, claimed, newKnb, newItems, ka, null)
             } else {
                 mainHandler.postDelayed({
-                    runSendMailBatchLoop(reqId, targetChar, tc, claimed, batchIdx + 1, newKnb, newItems, ka, null)
+                    runSendMailBatchLoop(sess, reqId, targetChar, tc, claimed, batchIdx + 1, newKnb, newItems, ka, null)
                 }, 800L)
             }
         }
     }
 
     private fun sendTransferFinal(
+        accountId: String,
         reqId: String,
         claimed: Int,
         totalKnb: Long,
@@ -641,57 +698,67 @@ open class BaseSlotWorkerService : Service() {
         })
     }
 
-    private fun runClaimMail(reqId: String) {
-        if (!isActive || webView == null || currentStatus != "RUNNING") {
+    private fun runClaimMail(sess: AccountSession?, fallbackAccId: String, reqId: String) {
+        if (sess == null || !sess.isActive || sess.webView == null || sess.currentStatus != "RUNNING") {
             sendEvent(SlotProtocol.EVT_CLAIM_RESULT, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess?.accountId ?: fallbackAccId)
                 putString(SlotProtocol.KEY_PAYLOAD, """{"ok":false,"claimed":0}""")
             })
             return
         }
-        evalAsyncJs(JsScripts.buildMainClaimMailScript(), 12_000L) { wrap ->
+        evalAsyncJs(sess, JsScripts.buildMainClaimMailScript(), 12_000L) { wrap ->
             val res = wrap?.optJSONObject("result") ?: JSONObject("""{"ok":false,"claimed":0}""")
             sendEvent(SlotProtocol.EVT_CLAIM_RESULT, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
                 putString(SlotProtocol.KEY_PAYLOAD, res.toString())
             })
         }
     }
 
-    private fun runScanCharName(reqId: String) {
-        if (!isActive || webView == null || currentStatus != "RUNNING") {
+    private fun runScanCharName(sess: AccountSession?, fallbackAccId: String, reqId: String) {
+        if (sess == null || !sess.isActive || sess.webView == null || sess.currentStatus != "RUNNING") {
             sendEvent(SlotProtocol.EVT_SCAN_NAME_RESULT, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess?.accountId ?: fallbackAccId)
                 putString(SlotProtocol.KEY_CHAR_NAME, "")
             })
             return
         }
-        evalAsyncJs(JsScripts.buildScanCharNameScript(), 10_000L) { wrap ->
+        evalAsyncJs(sess, JsScripts.buildScanCharNameScript(), 10_000L) { wrap ->
             val found = wrap?.optJSONObject("result")?.optString("charName", "") ?: ""
             sendEvent(SlotProtocol.EVT_SCAN_NAME_RESULT, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
                 putString(SlotProtocol.KEY_CHAR_NAME, found)
             })
         }
     }
 
-    private fun exportInspectSession(reqId: String) {
-        val wv = webView
+    private fun exportInspectSession(sess: AccountSession?, fallbackAccId: String, reqId: String) {
+        if (sess == null) {
+            sendEvent(SlotProtocol.EVT_INSPECT_SESSION, Bundle().apply {
+                putString(SlotProtocol.KEY_REQUEST_ID, reqId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, fallbackAccId)
+                putString(SlotProtocol.KEY_COOKIES, "")
+                putString(SlotProtocol.KEY_LOCAL_JSON, "{}")
+                putString(SlotProtocol.KEY_SESSION_JSON, "{}")
+            })
+            return
+        }
+        val wv = sess.webView
         val cookies = try {
-            CookieManager.getInstance().getCookie(gameUrl) ?: ""
+            sess.cookieManager().getCookie(sess.gameUrl) ?: ""
         } catch (_: Exception) {
             ""
         }
-        if (wv == null || !isActive) {
+        if (wv == null || !sess.isActive) {
             sendEvent(SlotProtocol.EVT_INSPECT_SESSION, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
                 putString(SlotProtocol.KEY_COOKIES, cookies)
-                putString(SlotProtocol.KEY_LOCAL_JSON, sessionSnapshot?.toString() ?: "{}")
+                putString(SlotProtocol.KEY_LOCAL_JSON, sess.sessionSnapshot?.toString() ?: "{}")
                 putString(SlotProtocol.KEY_SESSION_JSON, "{}")
             })
             return
@@ -699,7 +766,7 @@ open class BaseSlotWorkerService : Service() {
         wv.evaluateJavascript(
             "(function(){var l={},s={};try{for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(k)l[k]=localStorage.getItem(k);}}catch(e){}try{for(var j=0;j<sessionStorage.length;j++){var sk=sessionStorage.key(j);if(sk)s[sk]=sessionStorage.getItem(sk);}}catch(e2){}return JSON.stringify({l:l,s:s});})();"
         ) { raw ->
-            var localJson = sessionSnapshot?.toString() ?: "{}"
+            var localJson = sess.sessionSnapshot?.toString() ?: "{}"
             var sessJson = "{}"
             try {
                 val decodedStr = if (raw != null && raw.startsWith("\"")) JSONObject("{\"v\":$raw}").getString("v") else raw
@@ -711,7 +778,7 @@ open class BaseSlotWorkerService : Service() {
             } catch (_: Exception) {}
             sendEvent(SlotProtocol.EVT_INSPECT_SESSION, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)
-                putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
                 putString(SlotProtocol.KEY_COOKIES, cookies)
                 putString(SlotProtocol.KEY_LOCAL_JSON, localJson)
                 putString(SlotProtocol.KEY_SESSION_JSON, sessJson)
@@ -719,75 +786,103 @@ open class BaseSlotWorkerService : Service() {
         }
     }
 
-    private fun freeRamNow() {
-        webView?.let { wv ->
-            wv.clearCache(false)
-            wv.evaluateJavascript(
-                "(function(){try{if(window.gc)window.gc();}catch(e){}})();",
-                null
-            )
+    private fun freeRamNow(accountId: String = "") {
+        val targets = if (accountId.isNotEmpty()) {
+            listOfNotNull(sessions[accountId])
+        } else {
+            sessions.values.toList()
+        }
+        for (sess in targets) {
+            sess.webView?.let { wv ->
+                wv.clearCache(false)
+                wv.evaluateJavascript(
+                    "(function(){try{if(window.__pcTrimDom)window.__pcTrimDom();if(window.gc)window.gc();}catch(e){}})();",
+                    null
+                )
+            }
         }
         System.gc()
     }
 
-    private fun stopSession(gracefulLogout: Boolean, requestId: String) {
-        val wv = webView
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            freeRamNow("")
+        }
+    }
+
+    private fun stopSession(
+        session: AccountSession?,
+        gracefulLogout: Boolean,
+        requestId: String,
+        fallbackAccountId: String
+    ) {
+        if (session == null) {
+            sendEvent(SlotProtocol.EVT_STOPPED, Bundle().apply {
+                putString(SlotProtocol.KEY_REQUEST_ID, requestId)
+                putString(SlotProtocol.KEY_ACCOUNT_ID, fallbackAccountId)
+                putBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, gracefulLogout)
+            })
+            return
+        }
+        val wv = session.webView
         if (wv == null) {
-            finishStop(gracefulLogout, requestId)
+            finishStop(session, gracefulLogout, requestId)
             return
         }
         wv.evaluateJavascript("(function(){return window.__pcSnapshotStorage?window.__pcSnapshotStorage():null;})();") { raw ->
-            saveSnapshotFromEval(raw)
+            saveSnapshotFromEval(session, raw)
             if (gracefulLogout) {
-                evalAsyncJs(JsScripts.buildCleanLogoutScript(), 5000L) {
-                    finishStop(true, requestId)
+                evalAsyncJs(session, JsScripts.buildCleanLogoutScript(), 5000L) {
+                    finishStop(session, true, requestId)
                 }
             } else {
-                finishStop(false, requestId)
+                finishStop(session, false, requestId)
             }
         }
     }
 
-    private fun finishStop(gracefulLogout: Boolean, requestId: String) {
-        isActive = false
-        pollBusy = false
-        transferBusy = false
-        autoInstalled = false
-        currentStatus = "STOPPED"
-        currentPhase = "OFFLINE"
-        mainHandler.removeCallbacksAndMessages(null)
-        pendingAsync.clear()
-        destroyWebView()
-        clearBrowserDataSync()
+    private fun finishStop(sess: AccountSession, gracefulLogout: Boolean, requestId: String) {
+        sess.isActive = false
+        sess.pollBusy = false
+        sess.transferBusy = false
+        sess.autoInstalled = false
+        sess.currentStatus = "STOPPED"
+        sess.currentPhase = "OFFLINE"
+        mainHandler.removeCallbacks(sess.pollRunnable)
+        destroyWebView(sess)
+        clearBrowserDataSync(sess)
+        sessions.remove(sess.accountId)
+        System.gc()
         sendEvent(SlotProtocol.EVT_STOPPED, Bundle().apply {
             putString(SlotProtocol.KEY_REQUEST_ID, requestId)
-            putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+            putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
             putBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, gracefulLogout)
         })
     }
 
-    private fun destroyWebView() {
-        webView?.let { wv ->
+    private fun destroyWebView(sess: AccountSession) {
+        sess.webView?.let { wv ->
             try {
                 wv.stopLoading()
                 wv.loadUrl("about:blank")
                 wv.clearHistory()
-                wv.clearCache(true)
+                wv.clearCache(false)
                 wv.removeAllViews()
                 wv.destroy()
             } catch (_: Throwable) {}
         }
-        webView = null
+        sess.webView = null
     }
 
-    private fun clearBrowserDataSync() {
+    private fun clearBrowserDataSync(sess: AccountSession) {
         try {
-            val cm = CookieManager.getInstance()
+            val cm = sess.cookieManager()
             cm.removeAllCookies(null)
             cm.flush()
         } catch (_: Throwable) {}
         try {
-            WebStorage.getInstance().deleteAllData()
+            sess.webStorage().deleteAllData()
         } catch (_: Throwable) {}
     }
 
@@ -801,9 +896,13 @@ open class BaseSlotWorkerService : Service() {
     }
 
     override fun onDestroy() {
-        isActive = false
         mainHandler.removeCallbacksAndMessages(null)
-        destroyWebView()
+        pendingAsync.clear()
+        sessions.values.toList().forEach { sess ->
+            sess.isActive = false
+            destroyWebView(sess)
+        }
+        sessions.clear()
         super.onDestroy()
     }
 }

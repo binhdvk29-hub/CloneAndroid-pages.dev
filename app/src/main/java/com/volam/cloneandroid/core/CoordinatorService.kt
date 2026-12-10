@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -21,10 +22,13 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.PowerManager
+import android.os.Process
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.webkit.WebViewFeature
 import com.volam.cloneandroid.BuildConfig
 import com.volam.cloneandroid.data.AccountRecord
+import com.volam.cloneandroid.data.AppSettings
 import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.ConfigStore
 import com.volam.cloneandroid.data.LogEntry
@@ -51,6 +55,7 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.text.Normalizer
 import java.time.Instant
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -71,7 +76,9 @@ class CoordinatorService : Service() {
         val slotIndex: Int,
         var serviceMessenger: Messenger? = null,
         var connection: ServiceConnection? = null,
-        var boundAccountId: String? = null,
+        val boundAccountIds: MutableSet<String> = Collections.synchronizedSet(HashSet()),
+        var proxyGroupId: String = "",
+        var idleKillRunnable: Runnable? = null,
         var bindReadyDeferred: CompletableDeferred<Messenger>? = null
     )
 
@@ -120,6 +127,7 @@ class CoordinatorService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var lastNotifUpdateAt: Long = 0L
+    private var lastTrimAt: Long = 0L
 
     private class IncomingHandler(service: CoordinatorService) : Handler(Looper.getMainLooper()) {
         private val ref = WeakReference(service)
@@ -282,8 +290,52 @@ class CoordinatorService : Service() {
         } catch (_: Throwable) {}
     }
 
+    private fun isMultiProfileEnabled(settings: AppSettings = store.getSettings()): Boolean {
+        if (!settings.lowRamMode) return false
+        return try {
+            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun cancelIdleKill(sc: SlotConn) {
+        sc.idleKillRunnable?.let { mainHandler.removeCallbacks(it) }
+        sc.idleKillRunnable = null
+    }
+
+    private fun killSlotProcess(slotIndex: Int) {
+        val sc = slotConns[slotIndex] ?: return
+        cancelIdleKill(sc)
+        if (sc.boundAccountIds.isNotEmpty()) return
+        try {
+            sc.serviceMessenger?.send(Message.obtain(null, SlotProtocol.CMD_KILL_PROCESS))
+        } catch (_: Throwable) {}
+        sc.connection?.let { c ->
+            try { unbindService(c) } catch (_: Throwable) {}
+        }
+        sc.serviceMessenger = null
+        sc.connection = null
+        sc.bindReadyDeferred = null
+        sc.proxyGroupId = ""
+        slotConns.remove(slotIndex)
+    }
+
+    private fun scheduleIdleKill(sc: SlotConn, delayMs: Long = 5000L) {
+        if (sc.boundAccountIds.isNotEmpty()) return
+        cancelIdleKill(sc)
+        val r = Runnable {
+            if (sc.boundAccountIds.isEmpty()) {
+                killSlotProcess(sc.slotIndex)
+            }
+        }
+        sc.idleKillRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
     private suspend fun bindSlotMessenger(slotIndex: Int): Messenger {
         val sc = slotConns.computeIfAbsent(slotIndex) { SlotConn(it) }
+        cancelIdleKill(sc)
         sc.serviceMessenger?.let { if (it.binder.isBinderAlive) return it }
 
         val existingDef = sc.bindReadyDeferred
@@ -309,9 +361,12 @@ class CoordinatorService : Service() {
 
             override fun onServiceDisconnected(name: ComponentName?) {
                 sc.serviceMessenger = null
-                val lostAccId = sc.boundAccountId
-                sc.boundAccountId = null
-                if (!lostAccId.isNullOrEmpty()) {
+                val lostIds = synchronized(sc.boundAccountIds) {
+                    val copy = sc.boundAccountIds.toList()
+                    sc.boundAccountIds.clear()
+                    copy
+                }
+                for (lostAccId in lostIds) {
                     val rt = workers[lostAccId]
                     if (rt != null && rt.status !in listOf("STOPPED", "PAUSED_VISIBLE")) {
                         rt.status = "ERROR"
@@ -334,12 +389,35 @@ class CoordinatorService : Service() {
             ?: throw IllegalStateException("Không phản hồi từ tiến trình :slot$slotIndex")
     }
 
-    private fun allocateFreeSlot(): Int {
+    private fun allocateSlotForAccount(proxyGroupId: String, useMultiProfile: Boolean): Int {
+        val pid = proxyGroupId.ifBlank { "direct" }
+        if (useMultiProfile) {
+            // Reuse existing worker process matching the exact proxyGroupId (<= MAX_ACCOUNTS_PER_IP per group)
+            val existing = slotConns.values.firstOrNull { sc ->
+                sc.proxyGroupId == pid && sc.boundAccountIds.isNotEmpty() && sc.boundAccountIds.size < MAX_ACCOUNTS_PER_IP
+            }
+            if (existing != null) {
+                cancelIdleKill(existing)
+                return existing.slotIndex
+            }
+            // Prefer already-alive empty slot before spawning a new process
+            val warmEmpty = slotConns.values.firstOrNull { it.boundAccountIds.isEmpty() }
+            if (warmEmpty != null) {
+                cancelIdleKill(warmEmpty)
+                warmEmpty.proxyGroupId = pid
+                return warmEmpty.slotIndex
+            }
+        }
         val used = slotConns.values.mapNotNull { sc ->
-            if (!sc.boundAccountId.isNullOrEmpty()) sc.slotIndex else null
+            if (sc.boundAccountIds.isNotEmpty()) sc.slotIndex else null
         }.toSet()
         for (i in 1..MAX_ACCOUNTS_PER_IP) {
-            if (!used.contains(i)) return i
+            if (!used.contains(i)) {
+                val sc = slotConns.computeIfAbsent(i) { SlotConn(it) }
+                cancelIdleKill(sc)
+                sc.proxyGroupId = pid
+                return i
+            }
         }
         throw IllegalStateException("Tất cả $MAX_ACCOUNTS_PER_IP slot WebView đều đang bận.")
     }
@@ -601,8 +679,23 @@ class CoordinatorService : Service() {
                 return@launch
             }
 
+            val useMultiProfile = isMultiProfileEnabled(freshSettings)
+            val pg = store.listProxyGroups().find { it.id == freshAcc.proxyGroupId }
+            val proxyGrpId = pg?.id ?: "direct"
+
             val slotIdx = try {
-                if (rt.slotIndex in 1..MAX_ACCOUNTS_PER_IP) rt.slotIndex else allocateFreeSlot()
+                if (rt.slotIndex in 1..MAX_ACCOUNTS_PER_IP) {
+                    val existingConn = slotConns[rt.slotIndex]
+                    if (existingConn != null && (!useMultiProfile || existingConn.proxyGroupId == proxyGrpId || existingConn.boundAccountIds.isEmpty())) {
+                        existingConn.proxyGroupId = proxyGrpId
+                        cancelIdleKill(existingConn)
+                        rt.slotIndex
+                    } else {
+                        allocateSlotForAccount(proxyGrpId, useMultiProfile)
+                    }
+                } else {
+                    allocateSlotForAccount(proxyGrpId, useMultiProfile)
+                }
             } catch (err: Exception) {
                 rt.status = "ERROR"
                 rt.error = err.message ?: "Hết slot"
@@ -614,18 +707,21 @@ class CoordinatorService : Service() {
             rt.phase = "LAUNCHING_SLOT"
             rt.startedAt = System.currentTimeMillis()
             rt.autoInstalled = false
-            slotConns.computeIfAbsent(slotIdx) { SlotConn(it) }.boundAccountId = accountId
+            val sc = slotConns.computeIfAbsent(slotIdx) { SlotConn(it) }
+            sc.proxyGroupId = proxyGrpId
+            sc.boundAccountIds.add(accountId)
+            cancelIdleKill(sc)
             emitState()
 
             try {
                 val messenger = bindSlotMessenger(slotIdx)
                 if (launchGen != globalGen || rt.launchGen != accGen || rt.status != "STARTING") {
-                    slotConns[slotIdx]?.boundAccountId = null
+                    sc.boundAccountIds.remove(accountId)
+                    if (sc.boundAccountIds.isEmpty()) scheduleIdleKill(sc)
                     rt.slotIndex = 0
                     return@launch
                 }
 
-                val pg = store.listProxyGroups().find { it.id == freshAcc.proxyGroupId }
                 val snap = store.loadSessionSnapshot(accountId)
 
                 val b = Bundle().apply {
@@ -645,6 +741,7 @@ class CoordinatorService : Service() {
                     putBoolean(SlotProtocol.KEY_BLOCK_ASSETS, freshSettings.blockHeavyAssets)
                     putBoolean(SlotProtocol.KEY_LIGHT_CANVAS, freshSettings.disableCanvasRender)
                     putInt(SlotProtocol.KEY_SOFT_RELOAD_MIN, freshSettings.softReloadMinutes)
+                    putBoolean(SlotProtocol.KEY_USE_MULTI_PROFILE, useMultiProfile)
                 }
                 val m = Message.obtain(null, SlotProtocol.CMD_START).apply {
                     replyTo = serviceMessenger
@@ -653,10 +750,14 @@ class CoordinatorService : Service() {
                 messenger.send(m)
                 rt.status = "LOGGING_IN"
                 rt.phase = "NAVIGATING"
-                logMsg(accountId, "Đã mở slot ẩn :slot$slotIdx (${pg?.name ?: "direct"})")
+                val shareTag = if (useMultiProfile) "dùng chung nhân :slot$slotIdx" else ":slot$slotIdx"
+                logMsg(accountId, "Đã mở tab ẩn ($shareTag • ${pg?.name ?: "direct"})")
                 emitState()
             } catch (err: Exception) {
-                slotConns[slotIdx]?.boundAccountId = null
+                slotConns[slotIdx]?.let { c ->
+                    c.boundAccountIds.remove(accountId)
+                    if (c.boundAccountIds.isEmpty()) scheduleIdleKill(c)
+                }
                 rt.slotIndex = 0
                 rt.status = "ERROR"
                 rt.error = err.message ?: "Lỗi khởi động slot"
@@ -682,6 +783,7 @@ class CoordinatorService : Service() {
                         replyTo = serviceMessenger
                         data = Bundle().apply {
                             putString(SlotProtocol.KEY_REQUEST_ID, reqId)
+                            putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
                             putBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, gracefulLogout)
                         }
                     }
@@ -691,7 +793,10 @@ class CoordinatorService : Service() {
                     pendingReplies.remove(reqId)
                 }
             }
-            sc?.boundAccountId = null
+            sc?.let { c ->
+                c.boundAccountIds.remove(accountId)
+                if (c.boundAccountIds.isEmpty()) scheduleIdleKill(c)
+            }
         }
 
         rt.slotIndex = 0
@@ -725,7 +830,10 @@ class CoordinatorService : Service() {
                 try {
                     val m = Message.obtain(null, SlotProtocol.CMD_EXPORT_INSPECT_SESSION).apply {
                         replyTo = serviceMessenger
-                        data = Bundle().apply { putString(SlotProtocol.KEY_REQUEST_ID, reqId) }
+                        data = Bundle().apply {
+                            putString(SlotProtocol.KEY_REQUEST_ID, reqId)
+                            putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
+                        }
                     }
                     messenger.send(m)
                     val res = withTimeoutOrNull(4000L) { def.await() }
@@ -808,7 +916,10 @@ class CoordinatorService : Service() {
                 pendingReplies[reqId] = def
                 val m = Message.obtain(null, SlotProtocol.CMD_SCAN_CHAR_NAME).apply {
                     replyTo = serviceMessenger
-                    data = Bundle().apply { putString(SlotProtocol.KEY_REQUEST_ID, reqId) }
+                    data = Bundle().apply {
+                        putString(SlotProtocol.KEY_REQUEST_ID, reqId)
+                        putString(SlotProtocol.KEY_ACCOUNT_ID, acc.id)
+                    }
                 }
                 messenger.send(m)
                 val res = withTimeoutOrNull(11_000L) { def.await() }
@@ -856,6 +967,7 @@ class CoordinatorService : Service() {
                 replyTo = serviceMessenger
                 data = Bundle().apply {
                     putString(SlotProtocol.KEY_REQUEST_ID, reqId)
+                    putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
                     putString(SlotProtocol.KEY_TARGET_MAIN_CHAR, targetChar)
                     putString(SlotProtocol.KEY_TRANSFER_CONFIG, acc.transferConfig.toJson().toString())
                 }
@@ -922,7 +1034,10 @@ class CoordinatorService : Service() {
             try {
                 val m = Message.obtain(null, SlotProtocol.CMD_RUN_CLAIM_MAIL).apply {
                     replyTo = serviceMessenger
-                    data = Bundle().apply { putString(SlotProtocol.KEY_REQUEST_ID, reqId) }
+                    data = Bundle().apply {
+                        putString(SlotProtocol.KEY_REQUEST_ID, reqId)
+                        putString(SlotProtocol.KEY_ACCOUNT_ID, main.id)
+                    }
                 }
                 messenger.send(m)
                 val b = withTimeoutOrNull(14_000L) { def.await() }
@@ -953,6 +1068,7 @@ class CoordinatorService : Service() {
             val m = Message.obtain(null, SlotProtocol.CMD_PUSH_AUTO).apply {
                 replyTo = serviceMessenger
                 data = Bundle().apply {
+                    putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
                     putString(SlotProtocol.KEY_AUTO_CONFIG, acc.autoConfig.toJson().toString())
                     putBoolean(SlotProtocol.KEY_IMMEDIATE, immediate)
                 }
@@ -1031,17 +1147,12 @@ class CoordinatorService : Service() {
             stopAccount(id, gracefulLogout = false)
         }
         // Kill every bound slot process to reclaim 100% WebView memory immediately
-        for ((_, sc) in slotConns.entries) {
-            sc.boundAccountId = null
-            try {
-                sc.serviceMessenger?.send(Message.obtain(null, SlotProtocol.CMD_KILL_PROCESS))
-            } catch (_: Throwable) {}
-            sc.connection?.let { c ->
-                try { unbindService(c) } catch (_: Throwable) {}
-            }
-            sc.serviceMessenger = null
-            sc.connection = null
+        for (sc in slotConns.values.toList()) {
+            cancelIdleKill(sc)
+            sc.boundAccountIds.clear()
+            killSlotProcess(sc.slotIndex)
         }
+        slotConns.clear()
         releaseWakeLocks()
         System.gc()
         emitState()
@@ -1300,9 +1411,15 @@ class CoordinatorService : Service() {
 
     fun freeRamAll(): JSONObject {
         var cleaned = 0
-        for (sc in slotConns.values) {
+        var killedIdle = 0
+        for (sc in slotConns.values.toList()) {
+            if (sc.boundAccountIds.isEmpty()) {
+                killSlotProcess(sc.slotIndex)
+                killedIdle++
+                continue
+            }
             val m = sc.serviceMessenger ?: continue
-            if (sc.boundAccountId.isNullOrEmpty() || !m.binder.isBinderAlive) continue
+            if (!m.binder.isBinderAlive) continue
             try {
                 m.send(Message.obtain(null, SlotProtocol.CMD_FREE_RAM))
                 cleaned++
@@ -1310,9 +1427,20 @@ class CoordinatorService : Service() {
         }
         System.gc()
         val sys = getSystemMetrics()
-        logMsg(null, "🧹 Đã dọn RAM trên $cleaned tab — RAM máy: ${sys.optDouble("usedRamGb")}/${sys.optDouble("totalRamGb")} GB (${sys.optInt("ramPercent")}%)", "success")
+        logMsg(null, "🧹 Đã dọn RAM trên $cleaned nhân WebView (diệt $killedIdle nhân rảnh) — App PSS: ${sys.optInt("appPssMb")} MB • Máy: ${sys.optDouble("usedRamGb")}/${sys.optDouble("totalRamGb")} GB", "success")
         emitState()
-        return JSONObject().put("ok", true).put("tabsCleaned", cleaned).put("system", sys)
+        return JSONObject().put("ok", true).put("tabsCleaned", cleaned).put("killedIdle", killedIdle).put("system", sys)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val now = System.currentTimeMillis()
+            if (now - lastTrimAt >= 30_000L) {
+                lastTrimAt = now
+                mainHandler.post { freeRamAll() }
+            }
+        }
     }
 
     fun getSystemMetrics(): JSONObject {
@@ -1326,7 +1454,23 @@ class CoordinatorService : Service() {
 
         val runningWorkers = workers.values.filter { it.status in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING") }
         val totalHeapMb = Math.round(runningWorkers.sumOf { it.heapMb } * 10.0) / 10.0
-        val activeSlots = slotConns.values.count { !it.boundAccountId.isNullOrEmpty() }
+        val activeSlots = runningWorkers.size
+        val workerProcessCount = slotConns.values.count { it.boundAccountIds.isNotEmpty() }
+        val multiProfileActive = isMultiProfileEnabled()
+
+        val appPssMb = try {
+            val myUid = Process.myUid()
+            val pids = am.runningAppProcesses
+                ?.filter { it.uid == myUid }
+                ?.map { it.pid }
+                ?.toIntArray()
+                ?: intArrayOf(Process.myPid())
+            val memInfos = am.getProcessMemoryInfo(pids)
+            val totalKb = memInfos.sumOf { it.totalPss }
+            Math.round(totalKb / 1024.0).toInt()
+        } catch (_: Throwable) {
+            0
+        }
 
         return JSONObject().apply {
             put("totalRamGb", totalGb)
@@ -1334,8 +1478,11 @@ class CoordinatorService : Service() {
             put("freeRamGb", freeGb)
             put("ramPercent", pct)
             put("lowMemory", mi.lowMemory)
-            put("activeEngine", "android-webview-multiprocess")
+            put("activeEngine", if (multiProfileActive) "webview-multiprofile-shared" else "android-webview-multiprocess")
             put("activeSlots", activeSlots)
+            put("workerProcessCount", workerProcessCount)
+            put("multiProfileActive", multiProfileActive)
+            put("appPssMb", appPssMb)
             put("totalHeapMb", totalHeapMb)
             put("appVersion", BuildConfig.VERSION_NAME)
         }

@@ -59,12 +59,14 @@ function renderAll() {
   const sys = state.system || {};
   const ramPct = Number(sys.ramPercent || 0);
   const ramColor = ramPct >= 85 ? 'var(--red)' : ramPct >= 72 ? 'var(--accent)' : 'var(--green)';
-  const ramMainText = sys.totalRamGb
-    ? `<span style="color:${ramColor}">${sys.usedRamGb} / ${sys.totalRamGb} GB (${ramPct}%)</span>`
-    : `${totalHeap.toFixed(1)} MB`;
+  const ramMainText = sys.appPssMb > 0
+    ? `<span style="color:${ramColor}">App: ${sys.appPssMb} MB</span> <span style="font-size:12px;color:var(--muted)">(Máy ${ramPct}%)</span>`
+    : (sys.totalRamGb
+      ? `<span style="color:${ramColor}">${sys.usedRamGb} / ${sys.totalRamGb} GB (${ramPct}%)</span>`
+      : `${totalHeap.toFixed(1)} MB`);
   const ramSubText = sys.totalRamGb
-    ? `Trống: ${sys.freeRamGb} GB • Slot: ${sys.activeSlots || 0}/8 • JS Heap: ${totalHeap.toFixed(0)} MB`
-    : 'Multi-WebView siêu tiết kiệm RAM';
+    ? `Trống: ${sys.freeRamGb} GB • ${sys.multiProfileActive ? `MultiProfile (${sys.workerProcessCount || 0} nhân)` : `Slot: ${sys.activeSlots || 0}/8`} • JS: ${totalHeap.toFixed(0)} MB`
+    : 'WebView MultiProfile siêu tiết kiệm RAM';
 
   const qSum = state.queueSummary || {};
   const bossInfo = qSum.bossHk || {};
@@ -485,7 +487,9 @@ document.getElementById('btnFreeRam').onclick = async () => {
   try {
     const res = await api('/api/system/free-ram', 'POST');
     const sys = res.system || {};
-    alert(`Đã dọn RAM trên ${res.tabsCleaned || 0} slot.\nRAM máy: ${sys.usedRamGb || '?'} / ${sys.totalRamGb || '?'} GB (Trống ${sys.freeRamGb || '?'} GB).`);
+    const killedMsg = res.killedIdle > 0 ? ` & diệt ${res.killedIdle} nhân rảnh` : '';
+    const appPssTxt = sys.appPssMb > 0 ? `\nRAM App hiện tại (PSS): ${sys.appPssMb} MB (${sys.workerProcessCount || 0} nhân)` : '';
+    alert(`Đã dọn RAM trên ${res.tabsCleaned || 0} nhân WebView${killedMsg}.${appPssTxt}\nRAM máy: ${sys.usedRamGb || '?'} / ${sys.totalRamGb || '?'} GB (Trống ${sys.freeRamGb || '?'} GB).`);
   } catch (err) {
     alert(err.message);
   } finally {
@@ -764,7 +768,9 @@ document.getElementById('statsGrid').addEventListener('click', async (ev) => {
 });
 
 function connectEvents() {
+  try { if (window.__es) window.__es.close(); } catch {}
   const es = new EventSource('/api/events');
+  window.__es = es;
   es.addEventListener('state', (ev) => {
     try {
       state = JSON.parse(ev.data);

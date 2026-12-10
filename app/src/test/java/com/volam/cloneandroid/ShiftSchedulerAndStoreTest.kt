@@ -449,4 +449,30 @@ class ShiftSchedulerAndStoreTest {
         )
         assertEquals(listOf(c1.id), q2.toStart.map { it.account.id })
     }
+
+    @Test
+    fun lowRamOptimization_presetsAndPreloadScriptStripHeavyGraphicsKeep1xSpeed() {
+        val dir = tempFolder.newFolder("low_ram")
+        val store = ConfigStore(dir)
+        store.load()
+        val settings = store.getSettings()
+        assertTrue(settings.lowRamMode)
+        assertEquals(150, settings.fpsHeadlessMs)
+        assertEquals(60, settings.softReloadMinutes)
+
+        val preload = JsScripts.buildPreloadScript(
+            tabIndex = 0,
+            accountId = "acc_1",
+            fpsHeadlessMs = settings.fpsHeadlessMs,
+            disableCanvasRender = true,
+            sessionSnapshot = null
+        )
+        assertTrue(preload.contains("devicePixelRatio"))
+        assertTrue(preload.contains("indexOf('webgl') >= 0"))
+        assertTrue(preload.contains("window.Audio = function"))
+        assertTrue(preload.contains("__vlmLowRamStyle"))
+        assertTrue(preload.contains("window.__pcTrimDom"))
+        // Must preserve 1.0x speed delta clamp (<= 155ms)
+        assertTrue(preload.contains("Math.min(Math.max(0, elapsed), 155)"))
+    }
 }

@@ -40,6 +40,7 @@ object SlotProtocol {
     const val KEY_BLOCK_ASSETS = "blockAssets"
     const val KEY_LIGHT_CANVAS = "lightCanvas"
     const val KEY_SOFT_RELOAD_MIN = "softReloadMin"
+    const val KEY_USE_MULTI_PROFILE = "useMultiProfile"
     const val KEY_IMMEDIATE = "immediate"
     const val KEY_GRACEFUL_LOGOUT = "gracefulLogout"
     const val KEY_REQUEST_ID = "requestId"

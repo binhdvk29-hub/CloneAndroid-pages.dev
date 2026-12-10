@@ -235,8 +235,15 @@ object JsScripts {
 
   if (${if (disableCanvasRender) "true" else "false"}) {
     try {
+      Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function () { return 1; } });
+    } catch (eDpr) {}
+
+    try {
       var origGetCtx = HTMLCanvasElement.prototype.getContext;
       HTMLCanvasElement.prototype.getContext = function (kind) {
+        if (kind && String(kind).toLowerCase().indexOf('webgl') >= 0) {
+          return null;
+        }
         var ctx = origGetCtx.apply(this, arguments);
         if (ctx && kind === '2d' && !ctx.__pcLightPatched) {
           ctx.__pcLightPatched = true;
@@ -244,16 +251,75 @@ object JsScripts {
             Object.defineProperty(ctx, 'shadowBlur', { configurable: true, get: function () { return 0; }, set: function () {} });
             ctx.imageSmoothingEnabled = false;
             var cv = ctx.canvas;
-            if (cv && (cv.width > 240 || cv.height > 240)) {
-              ctx.drawImage = function () {};
-              ctx.putImageData = function () {};
+            if (cv && (cv.width > 160 || cv.height > 160)) {
+              var noop = function () {};
+              ctx.drawImage = noop;
+              ctx.putImageData = noop;
+              ctx.fillRect = noop;
+              ctx.strokeRect = noop;
+              ctx.clearRect = noop;
+              ctx.fillText = noop;
+              ctx.strokeText = noop;
+              ctx.fill = noop;
+              ctx.stroke = noop;
+              ctx.arc = noop;
+              ctx.createLinearGradient = function () { return { addColorStop: noop }; };
+              ctx.createRadialGradient = function () { return { addColorStop: noop }; };
             }
           } catch (eProp) {}
         }
         return ctx;
       };
     } catch (eCv) {}
+
+    try {
+      window.Audio = function () {
+        return {
+          play: function () { return Promise.resolve(); },
+          pause: function () {},
+          load: function () {},
+          addEventListener: function () {},
+          removeEventListener: function () {},
+          volume: 0,
+          muted: true
+        };
+      };
+      var fakeGain = { gain: { value: 0, setValueAtTime: function () {} }, connect: function () {} };
+      var fakeOsc = { connect: function () {}, start: function () {}, stop: function () {}, frequency: { value: 0 } };
+      var FakeAudioCtx = function () {
+        this.state = 'suspended';
+        this.destination = {};
+        this.createGain = function () { return fakeGain; };
+        this.createOscillator = function () { return fakeOsc; };
+        this.decodeAudioData = function () { return Promise.resolve(null); };
+        this.close = function () { return Promise.resolve(); };
+      };
+      window.AudioContext = FakeAudioCtx;
+      window.webkitAudioContext = FakeAudioCtx;
+    } catch (eAudio) {}
+
+    try {
+      var lowStyle = document.createElement('style');
+      lowStyle.id = '__vlmLowRamStyle';
+      lowStyle.textContent = '*,*::before,*::after{animation:none!important;transition:none!important;box-shadow:none!important;text-shadow:none!important;filter:none!important;backdrop-filter:none!important;}';
+      (document.head || document.documentElement).appendChild(lowStyle);
+    } catch (eCss) {}
   }
+
+  window.__pcTrimDom = function () {
+    try {
+      var boxes = document.querySelectorAll('#log, .log, #chat, .chat, #logs');
+      for (var b = 0; b < boxes.length; b++) {
+        var box = boxes[b];
+        while (box.children && box.children.length > 80) {
+          box.removeChild(box.firstElementChild);
+        }
+      }
+    } catch (eDom) {}
+  };
+  try {
+    setInterval(function () { if (window.__pcTrimDom) window.__pcTrimDom(); }, 60000);
+  } catch (eInt) {}
 
   try {
     window.alert = function (msg) { emitToHost('alert', String(msg || '')); };

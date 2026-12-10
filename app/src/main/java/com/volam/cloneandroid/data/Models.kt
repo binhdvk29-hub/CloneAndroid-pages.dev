@@ -426,9 +426,9 @@ data class AppSettings(
     val disableCanvasRender: Boolean = true,
     val lowRamMode: Boolean = true,
     val maxConcurrentTabs: Int = 4, // Optimal default for 6-8GB RAM phones (up to 8/IP)
-    val fpsHeadlessMs: Int = 130,
+    val fpsHeadlessMs: Int = 150,
     val staggerLoginMs: Int = 5000,
-    val softReloadMinutes: Int = 90,
+    val softReloadMinutes: Int = 60,
     val maxAccountsPerIp: Int = MAX_ACCOUNTS_PER_IP,
     val shiftRotationEnabled: Boolean = true,
     val shiftDurationMinutes: Int = 90,
