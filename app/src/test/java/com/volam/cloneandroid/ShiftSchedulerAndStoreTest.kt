@@ -11,10 +11,13 @@ import com.volam.cloneandroid.core.selectNextAccountsForDynamicQueue
 import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.ConfigStore
 import com.volam.cloneandroid.data.ProxyGroup
+import com.volam.cloneandroid.data.TransferConfig
 import com.volam.cloneandroid.data.WorkerRuntimeState
 import com.volam.cloneandroid.data.normalizeDoiNguyenLieu
 import com.volam.cloneandroid.data.parseBulkAccounts
 import com.volam.cloneandroid.data.parseProxyInput
+import com.volam.cloneandroid.inject.JsScripts
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -335,5 +338,65 @@ class ShiftSchedulerAndStoreTest {
         assertEquals("ALL_GROUPS_BURST", waveB.effectiveMode)
         assertEquals(8, waveB.globalBossCap)
         assertEquals(5, waveB.toStart.size)
+    }
+
+    @Test
+    fun transferCategories_defaultStrictlyToDoPhoAndMigrateLegacy() {
+        assertEquals(listOf("dophotim"), TransferConfig().categories)
+        assertEquals(listOf("dophotim"), TransferConfig.DEFAULT_CATEGORIES)
+
+        val dir = tempFolder.newFolder("migrate")
+        val dbFile = File(dir, "db.json")
+        dbFile.writeText(
+            JSONObject()
+                .put("version", 1)
+                .put(
+                    "accounts",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("id", "legacy1")
+                                .put("username", "legacy")
+                                .put(
+                                    "transferConfig",
+                                    JSONObject().put(
+                                        "categories",
+                                        JSONArray(listOf("vlmt", "ttk", "rngua", "hkmp", "hk", "bk", "dophotim"))
+                                    )
+                                )
+                        )
+                        .put(
+                            JSONObject()
+                                .put("id", "custom1")
+                                .put("username", "custom")
+                                .put(
+                                    "transferConfig",
+                                    JSONObject().put("categories", JSONArray(listOf("dophotim", "vlmt")))
+                                )
+                        )
+                        .put(
+                            JSONObject()
+                                .put("id", "knb1")
+                                .put("username", "knbonly")
+                                .put(
+                                    "transferConfig",
+                                    JSONObject().put("categories", JSONArray())
+                                )
+                        )
+                )
+                .toString(2)
+        )
+
+        val store = ConfigStore(dir)
+        store.load()
+        assertEquals(listOf("dophotim"), store.getAccount("legacy1")!!.transferConfig.categories)
+        assertEquals(listOf("dophotim", "vlmt"), store.getAccount("custom1")!!.transferConfig.categories)
+        assertEquals(emptyList<String>(), store.getAccount("knb1")!!.transferConfig.categories)
+
+        // Ensure JsScripts honors explicit empty list (no fallback) and narrows dophotim strictly to 'do pho'
+        val scriptEmpty = JsScripts.buildCloneSendMailScript(targetMainCharName = "Main", categories = emptyList())
+        assertTrue(scriptEmpty.contains("var cats = [];"))
+        assertTrue(scriptEmpty.contains("c === 'dophotim' && (txt.indexOf('do pho') >= 0"))
+        assertFalse(scriptEmpty.contains("txt.indexOf('do pho') >= 0 || txt.indexOf('huyen tinh') >= 0"))
     }
 }

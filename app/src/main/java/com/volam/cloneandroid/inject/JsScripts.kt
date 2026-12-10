@@ -696,7 +696,7 @@ object JsScripts {
         note: String = "Auto Android"
     ): String {
         val targetJson = JSONObject.quote(targetMainCharName.trim())
-        val catsJson = JSONArray(categories.ifEmpty { TransferConfig.DEFAULT_CATEGORIES }).toString()
+        val catsJson = JSONArray(categories).toString()
         val noteJson = JSONObject.quote(note)
         val keepK = keepKnb.coerceAtLeast(0)
         val threshK = sendKnbThreshold.coerceAtLeast(0)
@@ -772,10 +772,12 @@ object JsScripts {
       if (c === 'hkmp' && (txt.indexOf('hoang kim mon phai') >= 0 || /\bhkmp\b/.test(txt) || cls.indexOf('hkmp') >= 0)) return 'hkmp';
       if (c === 'hk' && (txt.indexOf('hoang kim') >= 0 || cls.indexOf('gold') >= 0 || cls.indexOf('r-hk') >= 0 || /\br4\b/.test(cls))) return 'hk';
       if (c === 'bk' && (txt.indexOf('bach kim') >= 0 || cls.indexOf('plat') >= 0 || cls.indexOf('r-bk') >= 0 || /\br5\b/.test(cls))) return 'bk';
-      if (c === 'dophotim' && (
-        txt.indexOf('do pho') >= 0 || txt.indexOf('huyen tinh') >= 0 || txt.indexOf('thuy tinh') >= 0 || txt.indexOf('bao thach') >= 0 ||
-        /\/(thbt|dtbk|dp|ht)\./i.test(img) || /\/mt\d+\./i.test(img)
-      )) return 'dophotim';
+      if (c === 'dophotim' && (txt.indexOf('do pho') >= 0 || /\/dp[^/]*\./i.test(img))) return 'dophotim';
+      if (c === 'htbt' && (
+        txt.indexOf('huyen tinh') >= 0 || txt.indexOf('thuy tinh') >= 0 ||
+        txt.indexOf('tinh hong bao thach') >= 0 || txt.indexOf('bao thach') >= 0 ||
+        /\/(thbt|dtbk|ht|ttsp)\./i.test(img)
+      )) return 'htbt';
     }
     return null;
   }

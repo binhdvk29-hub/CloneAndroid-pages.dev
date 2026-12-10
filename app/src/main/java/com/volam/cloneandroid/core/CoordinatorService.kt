@@ -29,6 +29,7 @@ import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.ConfigStore
 import com.volam.cloneandroid.data.LogEntry
 import com.volam.cloneandroid.data.MAX_ACCOUNTS_PER_IP
+import com.volam.cloneandroid.data.TransferConfig
 import com.volam.cloneandroid.data.WorkerRuntimeState
 import com.volam.cloneandroid.data.normNoAccent
 import com.volam.cloneandroid.server.LocalDashboardServer
@@ -1245,6 +1246,7 @@ class CoordinatorService : Service() {
 
     fun applyCompactFarmPresetAll(): JSONObject {
         val updatedCount = store.applyAutoToAllAccounts(AutoConfig.compactFarmPreset().toJson())
+        store.applyTransferCategoriesToAll(TransferConfig.DEFAULT_CATEGORIES)
         store.updateSettings(JSONObject().apply {
             put("schedulerMode", "DYNAMIC_QUEUE")
             put("mainYieldSlotWhenDone", true)

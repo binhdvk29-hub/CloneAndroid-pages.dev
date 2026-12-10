@@ -45,11 +45,21 @@ class ConfigStore(private val dataDir: File) {
 
             val accArr = parsed.optJSONArray("accounts")
             accounts.clear()
+            var migrated = false
             if (accArr != null) {
                 for (i in 0 until accArr.length()) {
-                    accArr.optJSONObject(i)?.let { accounts.add(AccountRecord.fromJson(it)) }
+                    accArr.optJSONObject(i)?.let { rawObj ->
+                        val acc = AccountRecord.fromJson(rawObj)
+                        if (TransferConfig.isLegacyDefaultCategories(acc.transferConfig.categories)) {
+                            accounts.add(acc.copy(transferConfig = acc.transferConfig.copy(categories = TransferConfig.DEFAULT_CATEGORIES)))
+                            migrated = true
+                        } else {
+                            accounts.add(acc)
+                        }
+                    }
                 }
             }
+            if (migrated) saveLocked()
         } catch (_: Exception) {
             saveLocked()
         }
@@ -208,6 +218,18 @@ class ConfigStore(private val dataDir: File) {
 
     fun applyAutoToAllAccounts(autoPatch: JSONObject): Int =
         applyPreset(autoPatch = autoPatch, transferPatch = null, scope = "ALL")
+
+    fun applyTransferCategoriesToAll(categories: List<String> = TransferConfig.DEFAULT_CATEGORIES): Int = synchronized(lock) {
+        val clean = categories.map { it.trim() }.filter { it.isNotEmpty() }
+        var count = 0
+        for (i in accounts.indices) {
+            val acc = accounts[i]
+            accounts[i] = acc.copy(transferConfig = acc.transferConfig.copy(categories = clean))
+            count++
+        }
+        if (count > 0) saveLocked()
+        count
+    }
 
     fun recordTransferStats(accId: String, gold: Long = 0L, knb: Long = 0L, items: Int = 0) = synchronized(lock) {
         val idx = accounts.indexOfFirst { it.id == accId }

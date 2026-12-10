@@ -230,7 +230,15 @@ data class TransferConfig(
     }
 
     companion object {
-        val DEFAULT_CATEGORIES = listOf("vlmt", "ttk", "rngua", "hkmp", "hk", "bk", "dophotim")
+        val DEFAULT_CATEGORIES = listOf("dophotim")
+        val LEGACY_DEFAULT_CATEGORIES = setOf("vlmt", "ttk", "rngua", "hkmp", "hk", "bk", "dophotim")
+
+        fun isLegacyDefaultCategories(cats: List<String>): Boolean {
+            if (cats.size != LEGACY_DEFAULT_CATEGORIES.size) return false
+            val lower = cats.map { it.lowercase() }.toSet()
+            return lower == LEGACY_DEFAULT_CATEGORIES
+        }
+
         fun fromJson(obj: JSONObject?): TransferConfig {
             val base = TransferConfig()
             return if (obj == null) base else base.mergePatch(obj)
