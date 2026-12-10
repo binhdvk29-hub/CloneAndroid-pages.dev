@@ -202,8 +202,11 @@ fun buildShiftPlan(
             continue
         }
 
-        val pinnedMains = if (clones.isNotEmpty()) mains.take((cap - 1).coerceAtLeast(0)) else mains.take(cap)
-        val rotatable = clones + mains.drop(pinnedMains.size)
+        val keepClones = clones.filter { it.keepRunningAfterDaily }
+        val normalClones = clones.filter { !it.keepRunningAfterDaily }
+        val pinCandidates = mains + keepClones
+        val pinnedMains = if (normalClones.isNotEmpty()) pinCandidates.take((cap - 1).coerceAtLeast(0)) else pinCandidates.take(cap)
+        val rotatable = normalClones + pinCandidates.drop(pinnedMains.size)
         val slotPerShift = (cap - pinnedMains.size).coerceAtLeast(1)
 
         if (!rotationEnabled) {
@@ -383,6 +386,14 @@ fun selectNextAccountsForDynamicQueue(
             }
         }
     }
+    // 4. Keep-running accounts stay/come back online whenever a slot is free
+    for (acc in eligibleIdle) {
+        if (seen.contains(acc.id)) continue
+        if (acc.keepRunningAfterDaily) {
+            seen.add(acc.id)
+            ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
+        }
+    }
 
     val toStart = mutableListOf<QueuedStartItem>()
     for (item in ordered) {
@@ -457,8 +468,10 @@ fun selectBossHkWavePlan(
 
     val toStop = mutableListOf<AccountRecord>()
     if (pendingIdle.isNotEmpty()) {
-        for (rAcc in runningAccounts) {
-            if (pausedIds.contains(rAcc.id) || !hasClearedSlot(rAcc)) continue
+        val doneRunning = runningAccounts
+            .filter { !pausedIds.contains(it.id) && hasClearedSlot(it) }
+            .sortedBy { if (it.keepRunningAfterDaily) 1 else 0 }
+        for (rAcc in doneRunning) {
             val pid = if (groupsById.containsKey(rAcc.proxyGroupId)) rAcc.proxyGroupId else "direct"
             if (pendingGroupsNeedSlot.contains(pid) || globalNeedSlots) {
                 toStop.add(rAcc)

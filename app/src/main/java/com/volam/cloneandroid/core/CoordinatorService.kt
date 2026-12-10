@@ -1180,7 +1180,12 @@ class CoordinatorService : Service() {
             val runningAll = getRunningAccountsList()
             if (runningAll.size > maxTabs) {
                 var excess = runningAll.size - maxTabs
-                val trimSorted = runningAll.sortedBy { if (it.dailyProgress.farmDoneDate == vnClock.vnDate) 0 else 1 }
+                val trimSorted = runningAll.sortedWith(
+                    compareBy<AccountRecord>(
+                        { if (it.keepRunningAfterDaily) 1 else 0 },
+                        { if (it.dailyProgress.farmDoneDate == vnClock.vnDate) 0 else 1 }
+                    )
+                )
                 for (acc in trimSorted) {
                     if (excess <= 0) break
                     val rt = runtimeFor(acc.id)
@@ -1211,10 +1216,24 @@ class CoordinatorService : Service() {
             }
 
             if (acc.role == "MAIN" && !settings.mainYieldSlotWhenDone) continue
+            if (acc.keepRunningAfterDaily && acc.dailyProgress.farmDoneDate == vnClock.vnDate) continue
 
             val evalRes = evaluateAccountFarmDone(acc, rt, settings, vnClock.vnDate)
             val dhbSettled = rt.dhbDoneSeenAt == 0L || (System.currentTimeMillis() - rt.dhbDoneSeenAt) >= 15_000L
             if (evalRes.done && dhbSettled) {
+                if (acc.keepRunningAfterDaily) {
+                    rt.finishingOut = true
+                    try {
+                        if (acc.transferConfig.enabled) {
+                            runTransferForAccount(acc.id)
+                        }
+                        store.markAccountFarmDone(acc.id, vnClock.vnDate)
+                        logMsg(acc.id, "📌 [${acc.username}] Hoàn tất tất cả hoạt động ngày (${evalRes.reason}) & đã dồn Thư → GIỮ CHẠY tiếp (không out)!", "success")
+                    } finally {
+                        rt.finishingOut = false
+                    }
+                    continue
+                }
                 rt.finishingOut = true
                 if (acc.transferConfig.enabled) {
                     runTransferForAccount(acc.id)

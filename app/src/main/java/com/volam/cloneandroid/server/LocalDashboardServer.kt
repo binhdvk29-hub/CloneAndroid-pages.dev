@@ -313,7 +313,7 @@ class LocalDashboardServer(
         // Accounts
         if (method == "POST" && p == "/api/accounts") {
             val acc = store.upsertAccount(body)
-            if (acc.role == "MAIN") {
+            if (acc.role == "MAIN" && body.has("username")) {
                 if (acc.charName.isNotEmpty()) {
                     coordinator.syncMainCharNameToClones(acc.id, acc.charName)
                 } else {

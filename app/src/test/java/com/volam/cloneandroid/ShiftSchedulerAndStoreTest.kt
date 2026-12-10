@@ -399,4 +399,54 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(scriptEmpty.contains("c === 'dophotim' && (txt.indexOf('do pho') >= 0"))
         assertFalse(scriptEmpty.contains("txt.indexOf('do pho') >= 0 || txt.indexOf('huyen tinh') >= 0"))
     }
+
+    @Test
+    fun keepRunningAfterDaily_persistsPinsInShiftsAndKeepsEligibleInDynamicQueue() {
+        val dir = tempFolder.newFolder("keep_running")
+        val store = ConfigStore(dir)
+        store.load()
+        val vnDate = "2026-12-10"
+        val groups = listOf(ProxyGroup(id = "direct", name = "Direct IP", maxOnline = 4))
+
+        val c1 = store.upsertAccount(
+            JSONObject().put("id", "c1").put("username", "c1").put("role", "CLONE").put("keepRunningAfterDaily", true)
+        )
+        store.markAccountFarmDone(c1.id, vnDate)
+        val c2 = store.upsertAccount(JSONObject().put("id", "c2").put("username", "c2").put("role", "CLONE"))
+        val c3 = store.upsertAccount(JSONObject().put("id", "c3").put("username", "c3").put("role", "CLONE"))
+        val c4 = store.upsertAccount(JSONObject().put("id", "c4").put("username", "c4").put("role", "CLONE"))
+        val c5 = store.upsertAccount(JSONObject().put("id", "c5").put("username", "c5").put("role", "CLONE"))
+
+        // Partial toggle preserves username and sets keepRunningAfterDaily
+        store.upsertAccount(JSONObject().put("id", c2.id).put("keepRunningAfterDaily", true))
+        val reloaded = ConfigStore(dir).apply { load() }
+        assertTrue(reloaded.getAccount(c2.id)!!.keepRunningAfterDaily)
+        assertEquals("c2", reloaded.getAccount(c2.id)!!.username)
+        store.upsertAccount(JSONObject().put("id", c2.id).put("keepRunningAfterDaily", false))
+
+        val accounts = store.listAccounts()
+        val settings = store.getSettings()
+        val shiftPlan = buildShiftPlan(accounts, groups, settings)
+        assertEquals(listOf("c1"), shiftPlan["direct"]!!.pinnedMains.map { it.id })
+
+        // Daily-pending accounts run first; once all done, keepRunningAfterDaily account c1 stays/comes online
+        val q1 = selectNextAccountsForDynamicQueue(
+            accounts = accounts,
+            runningIds = setOf(c2.id, c3.id),
+            proxyGroups = groups,
+            settings = settings,
+            vnDate = vnDate
+        )
+        assertEquals(listOf(c4.id, c5.id), q1.toStart.map { it.account.id })
+
+        listOf(c2, c3, c4, c5).forEach { store.markAccountFarmDone(it.id, vnDate) }
+        val q2 = selectNextAccountsForDynamicQueue(
+            accounts = store.listAccounts(),
+            runningIds = emptySet(),
+            proxyGroups = groups,
+            settings = settings,
+            vnDate = vnDate
+        )
+        assertEquals(listOf(c1.id), q2.toStart.map { it.account.id })
+    }
 }

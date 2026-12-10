@@ -314,6 +314,7 @@ data class AccountRecord(
     val mainAccountId: String = "",
     val proxyGroupId: String = "direct",
     val shiftGroup: Int = 0,
+    val keepRunningAfterDaily: Boolean = false,
     val enabled: Boolean = true,
     val notes: String = "",
     val autoConfig: AutoConfig = AutoConfig.defaultForRole(role),
@@ -331,6 +332,7 @@ data class AccountRecord(
         put("mainAccountId", mainAccountId)
         put("proxyGroupId", proxyGroupId)
         put("shiftGroup", shiftGroup)
+        put("keepRunningAfterDaily", keepRunningAfterDaily)
         put("enabled", enabled)
         put("notes", notes)
         put("autoConfig", autoConfig.toJson())
@@ -359,6 +361,7 @@ data class AccountRecord(
                 mainAccountId = obj.optString("mainAccountId", existing?.mainAccountId ?: "").trim(),
                 proxyGroupId = obj.optString("proxyGroupId", existing?.proxyGroupId ?: "direct").trim().ifBlank { "direct" },
                 shiftGroup = if (obj.has("shiftGroup")) obj.optInt("shiftGroup", 0).coerceAtLeast(0) else (existing?.shiftGroup ?: 0),
+                keepRunningAfterDaily = if (obj.has("keepRunningAfterDaily")) obj.optBoolean("keepRunningAfterDaily", false) else (existing?.keepRunningAfterDaily ?: false),
                 enabled = if (obj.has("enabled")) obj.optBoolean("enabled", true) else (existing?.enabled ?: true),
                 notes = obj.optString("notes", existing?.notes ?: "").trim(),
                 autoConfig = if (acObj != null) baseAuto.mergePatch(acObj) else baseAuto,
