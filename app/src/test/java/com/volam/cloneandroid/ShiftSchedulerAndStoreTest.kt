@@ -1,9 +1,11 @@
 package com.volam.cloneandroid
 
 import com.volam.cloneandroid.core.BOSS_HK_SLOTS_MIN
+import com.volam.cloneandroid.core.TOWER_EVAL_MIN_AGE_MS
 import com.volam.cloneandroid.core.TOWER_PROTECT_FLOOR
 import com.volam.cloneandroid.core.buildShiftPlan
 import com.volam.cloneandroid.core.canStartAccountOnIp
+import com.volam.cloneandroid.core.computeTowerSpeedEvaluation
 import com.volam.cloneandroid.core.evaluateAccountFarmDone
 import com.volam.cloneandroid.core.getBossHkWindow
 import com.volam.cloneandroid.core.normalizeSlotId
@@ -654,7 +656,7 @@ class ShiftSchedulerAndStoreTest {
     }
 
     @Test
-    fun twoPhasePriority_defersTowerAndSwapsSlowClimbersForFast() {
+    fun rollingPhase2_evalAfter24h_lienDauGate_andUyThacScriptsWork() {
         val dir = tempFolder.newFolder("tower_speed")
         val store = ConfigStore(dir)
         store.load()
@@ -663,73 +665,112 @@ class ShiftSchedulerAndStoreTest {
 
         val emaAcc = store.upsertAccount(
             JSONObject().put("username", "t_ema").put("password", "123")
-                .put("autoConfig", AutoConfig(thapNeDon = true).toJson())
+                .put("autoConfig", AutoConfig(thapNeDon = true, lienDau = true, lienDauMua = 2).toJson())
         )
-        store.updateAccountTowerMetrics(emaAcc.id, speedFpm = 10.0, speedDate = vnDate, floorToday = 300)
-        store.updateAccountTowerMetrics(emaAcc.id, speedFpm = 20.0, speedDate = vnDate, floorToday = 500)
-        assertEquals(16.0, store.getAccount(emaAcc.id)!!.dailyProgress.towerSpeedFpm, 0.01)
+        assertTrue(emaAcc.autoConfig.lienDau)
+        assertEquals(2, emaAcc.autoConfig.lienDauMua)
+        assertTrue(emaAcc.autoConfig.uyThacWhenOut)
+
+        store.updateAccountTowerMetrics(emaAcc.id, speedFpm = 10.0, speedDate = vnDate, floorToday = 300, absFloor = 4300, nowMs = now)
+        store.updateAccountTowerMetrics(emaAcc.id, speedFpm = 20.0, speedDate = vnDate, floorToday = 500, absFloor = 4500, nowMs = now + 60_000L)
+        assertEquals(13.5, store.getAccount(emaAcc.id)!!.dailyProgress.towerSpeedFpm, 0.01)
         assertEquals(500, store.getAccount(emaAcc.id)!!.dailyProgress.towerFloorToday)
+        assertEquals(4500, store.getAccount(emaAcc.id)!!.dailyProgress.towerAbsFloor)
+        assertEquals(now, store.getAccount(emaAcc.id)!!.dailyProgress.towerFirstMeasureAt)
         store.markAccountTowerDone(emaAcc.id, vnDate)
         assertEquals(vnDate, store.getAccount(emaAcc.id)!!.dailyProgress.towerDoneDate)
         assertEquals(vnDate, store.getAccount(emaAcc.id)!!.dailyProgress.farmDoneDate)
+        store.markAccountUyThac(emaAcc.id, now + 120_000L)
+        assertEquals(now + 120_000L, store.getAccount(emaAcc.id)!!.dailyProgress.lastUyThacAt)
         store.resetDailyProgress(emaAcc.id)
         assertEquals("", store.getAccount(emaAcc.id)!!.dailyProgress.towerDoneDate)
-        assertEquals(16.0, store.getAccount(emaAcc.id)!!.dailyProgress.towerSpeedFpm, 0.01)
+        assertEquals(0, store.getAccount(emaAcc.id)!!.dailyProgress.towerFloorToday)
+        assertEquals(13.5, store.getAccount(emaAcc.id)!!.dailyProgress.towerSpeedFpm, 0.01)
+        assertEquals(now, store.getAccount(emaAcc.id)!!.dailyProgress.towerFirstMeasureAt)
 
-        // Deferral check on afterTower
-        val dailyTowerAcc = AccountRecord(
-            id = "c_at",
-            username = "c_at",
+        // Lien Dau daily gate + rolling Phase 2 without yielding
+        val ldTowerAcc = AccountRecord(
+            id = "c_ld",
+            username = "c_ld",
             password = "123",
-            autoConfig = AutoConfig.compactFarmPreset().copy(thap = true, afterDailyEnabled = true, afterDailyFarm = false),
+            autoConfig = AutoConfig.compactFarmPreset().copy(lienDau = true, lienDauMua = 2, thap = true, afterDailyEnabled = true, afterDailyFarm = false),
             dailyProgress = DailyProgress()
         )
-        val rtDailyDone = WorkerRuntimeState(
-            accountId = "c_at",
+        val rtPendingLd = WorkerRuntimeState(
+            accountId = "c_ld",
             status = "RUNNING",
             autoInstalled = true,
             startedAt = now - 180_000L,
             telemetry = JSONObject()
-                .put("dtDone", true)
-                .put("pbDone", true)
-                .put("knbDone", 1000)
-                .put("knbRem", 0)
-                .put("dhbDone", 1)
-                .put("dhbInBag", 0)
-                .put("towerDone", false)
+                .put("dtDone", true).put("pbDone", true).put("knbDone", 1000).put("knbRem", 0)
+                .put("dhbDone", 1).put("dhbInBag", 0).put("lienDauDone", false).put("towerDone", false)
         )
-        val deferRes = evaluateAccountFarmDone(dailyTowerAcc, rtDailyDone, store.getSettings(), vnDate, now, deferTower = true)
-        assertTrue(deferRes.done)
-        assertEquals("DAILY_COMPLETE_DEFER_TOWER", deferRes.reason)
+        val pendingLdRes = evaluateAccountFarmDone(ldTowerAcc, rtPendingLd, store.getSettings(), vnDate, now, deferTower = false)
+        assertFalse(pendingLdRes.done)
+        assertFalse(pendingLdRes.phase1Done)
+        assertEquals(listOf("Liên Đấu", "Leo Tháp"), pendingLdRes.waitingFor)
 
-        val nonDeferRes = evaluateAccountFarmDone(dailyTowerAcc, rtDailyDone, store.getSettings(), vnDate, now, deferTower = false)
-        assertFalse(nonDeferRes.done)
-        assertEquals(listOf("Leo Tháp"), nonDeferRes.waitingFor)
+        val rtDailyDone = rtPendingLd.copy(
+            telemetry = JSONObject(rtPendingLd.telemetry.toString()).put("lienDauDone", true)
+        )
+        val rollingRes = evaluateAccountFarmDone(ldTowerAcc, rtDailyDone, store.getSettings(), vnDate, now, deferTower = false)
+        assertFalse(rollingRes.done)
+        assertTrue(rollingRes.phase1Done)
+        assertEquals("TOWER_CLIMBING", rollingRes.reason)
+        assertEquals(listOf("Leo Tháp"), rollingRes.waitingFor)
 
-        // Phase 2 swap test
+        // Rolling queue starts Phase 1 daily + fills leftover slots with Phase 2 Tower
         val groups = listOf(ProxyGroup(id = "direct", name = "IP Gốc", maxOnline = 8))
-        val settings = store.getSettings().copy(maxAccountsPerIp = 8, maxConcurrentTabs = 3)
-        val slow1 = AccountRecord(id = "slow1", username = "slow1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 4.0, towerSpeedDate = vnDate))
-        val fast1 = AccountRecord(id = "fast1", username = "fast1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 12.5, towerSpeedDate = vnDate))
-        val keepSlow = AccountRecord(id = "keepSlow", username = "keepSlow", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, keepRunningAfterDaily = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 2.0, towerSpeedDate = vnDate))
-        val nearTop = AccountRecord(id = "nearTop", username = "nearTop", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 3.0, towerSpeedDate = vnDate))
+        val settings2 = store.getSettings().copy(maxAccountsPerIp = 8, maxConcurrentTabs = 2)
+        val onlyT = AccountRecord(id = "onlyT", username = "onlyT", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true))
+        val dailyAcc = AccountRecord(id = "d1", username = "d1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(dt = true, thapNeDon = false))
+        val qRoll = selectNextAccountsForDynamicQueue(listOf(onlyT, dailyAcc), emptySet(), emptySet(), groups, settings2, vnDate, nowMs = now)
+        assertEquals(listOf("d1", "onlyT"), qRoll.toStart.map { it.account.id })
 
+        // Day 1 (< 24h): evaluation MEASURING, swap stays empty
+        val firstAt = now - (10 * 3_600_000L)
+        val slow1 = AccountRecord(id = "slow1", username = "slow1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 4.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
+        val mid1 = AccountRecord(id = "mid1", username = "mid1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 7.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
+        val fast1 = AccountRecord(id = "fast1", username = "fast1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 12.5, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
+        val evalDay1 = computeTowerSpeedEvaluation(listOf(slow1, mid1, fast1), vnDate, now)
+        assertFalse(evalDay1.evalReady)
+        assertEquals("MEASURING", evalDay1.byAccountId["fast1"]?.tier)
+
+        val rtsDay1 = mapOf("slow1" to WorkerRuntimeState(accountId = "slow1", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 4.0, towerLatestFloor = 250, towerMeasureStartAt = now - 240_000L))
+        val swapDay1 = selectTowerSpeedSwapPlan(listOf(slow1, mid1, fast1), listOf(slow1), rtsDay1, emptySet(), groups, settings2, vnDate, emptyMap(), now)
+        assertTrue(swapDay1.swaps.isEmpty())
+
+        // After 24h -> tiers FAST / MEDIUM / SLOW + slow-to-fast swaps
+        val after24h = firstAt + TOWER_EVAL_MIN_AGE_MS + 60_000L
+        val evalReady3 = computeTowerSpeedEvaluation(listOf(slow1, mid1, fast1), vnDate, after24h)
+        assertTrue(evalReady3.evalReady)
+        assertEquals("FAST", evalReady3.byAccountId["fast1"]?.tier)
+        assertEquals("MEDIUM", evalReady3.byAccountId["mid1"]?.tier)
+        assertEquals("SLOW", evalReady3.byAccountId["slow1"]?.tier)
+
+        val settings3 = store.getSettings().copy(maxAccountsPerIp = 8, maxConcurrentTabs = 3)
+        val keepSlow = AccountRecord(id = "keepSlow", username = "keepSlow", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, keepRunningAfterDaily = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 2.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
+        val nearTop = AccountRecord(id = "nearTop", username = "nearTop", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 3.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
         val rts = mapOf(
-            "slow1" to WorkerRuntimeState(accountId = "slow1", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 4.0, towerLatestFloor = 250, towerMeasureStartAt = now - 240_000L),
-            "keepSlow" to WorkerRuntimeState(accountId = "keepSlow", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 2.0, towerLatestFloor = 150, towerMeasureStartAt = now - 240_000L),
-            "nearTop" to WorkerRuntimeState(accountId = "nearTop", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 3.0, towerLatestFloor = TOWER_PROTECT_FLOOR + 10, towerMeasureStartAt = now - 240_000L)
+            "slow1" to WorkerRuntimeState(accountId = "slow1", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 4.0, towerLatestFloor = 250, towerMeasureStartAt = after24h - 240_000L),
+            "keepSlow" to WorkerRuntimeState(accountId = "keepSlow", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 2.0, towerLatestFloor = 150, towerMeasureStartAt = after24h - 240_000L),
+            "nearTop" to WorkerRuntimeState(accountId = "nearTop", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 3.0, towerLatestFloor = TOWER_PROTECT_FLOOR + 10, towerMeasureStartAt = after24h - 240_000L)
         )
         val swapRes = selectTowerSpeedSwapPlan(
             accounts = listOf(slow1, fast1, keepSlow, nearTop),
             runningAccounts = listOf(slow1, keepSlow, nearTop),
             runtimesById = rts,
             proxyGroups = groups,
-            settings = settings,
+            settings = settings3,
             vnDate = vnDate,
-            nowMs = now
+            nowMs = after24h
         )
         assertEquals(1, swapRes.swaps.size)
         assertEquals("slow1", swapRes.swaps[0].stopAccount.id)
         assertEquals("fast1", swapRes.swaps[0].startAccount.id)
+
+        // Verify login & logout Uy Thac scripts
+        assertTrue(JsScripts.buildLoginAndProbeScript("u", "p", "").contains("#utBack"))
+        assertTrue(JsScripts.buildCleanLogoutScript(enableUyThac = true).contains("uythac.start"))
     }
 }

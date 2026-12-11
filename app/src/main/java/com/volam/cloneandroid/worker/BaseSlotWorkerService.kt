@@ -150,6 +150,7 @@ open class BaseSlotWorkerService : Service() {
             SlotProtocol.CMD_STOP -> stopSession(
                 session = resolveSession(accId),
                 gracefulLogout = b.getBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, false),
+                enableUyThac = b.getBoolean(SlotProtocol.KEY_ENABLE_UY_THAC, true),
                 requestId = b.getString(SlotProtocol.KEY_REQUEST_ID, ""),
                 fallbackAccountId = accId
             )
@@ -814,6 +815,7 @@ open class BaseSlotWorkerService : Service() {
     private fun stopSession(
         session: AccountSession?,
         gracefulLogout: Boolean,
+        enableUyThac: Boolean,
         requestId: String,
         fallbackAccountId: String
     ) {
@@ -822,27 +824,29 @@ open class BaseSlotWorkerService : Service() {
                 putString(SlotProtocol.KEY_REQUEST_ID, requestId)
                 putString(SlotProtocol.KEY_ACCOUNT_ID, fallbackAccountId)
                 putBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, gracefulLogout)
+                putBoolean(SlotProtocol.KEY_UY_THAC_STARTED, false)
             })
             return
         }
         val wv = session.webView
         if (wv == null) {
-            finishStop(session, gracefulLogout, requestId)
+            finishStop(session, gracefulLogout, false, requestId)
             return
         }
         wv.evaluateJavascript("(function(){return window.__pcSnapshotStorage?window.__pcSnapshotStorage():null;})();") { raw ->
             saveSnapshotFromEval(session, raw)
             if (gracefulLogout) {
-                evalAsyncJs(session, JsScripts.buildCleanLogoutScript(), 5000L) {
-                    finishStop(session, true, requestId)
+                evalAsyncJs(session, JsScripts.buildCleanLogoutScript(enableUyThac), 5500L) { resJson ->
+                    val uyStarted = resJson?.optBoolean("uyThac", false) == true
+                    finishStop(session, true, uyStarted, requestId)
                 }
             } else {
-                finishStop(session, false, requestId)
+                finishStop(session, false, false, requestId)
             }
         }
     }
 
-    private fun finishStop(sess: AccountSession, gracefulLogout: Boolean, requestId: String) {
+    private fun finishStop(sess: AccountSession, gracefulLogout: Boolean, uyThacStarted: Boolean, requestId: String) {
         sess.isActive = false
         sess.pollBusy = false
         sess.transferBusy = false
@@ -858,6 +862,7 @@ open class BaseSlotWorkerService : Service() {
             putString(SlotProtocol.KEY_REQUEST_ID, requestId)
             putString(SlotProtocol.KEY_ACCOUNT_ID, sess.accountId)
             putBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, gracefulLogout)
+            putBoolean(SlotProtocol.KEY_UY_THAC_STARTED, uyThacStarted)
         })
     }
 

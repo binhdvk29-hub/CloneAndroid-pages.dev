@@ -547,32 +547,65 @@ class CoordinatorService : Service() {
     private fun updateTowerSpeedTracker(accountId: String, rt: WorkerRuntimeState, tel: JSONObject) {
         val vnDate = getVnClock().vnDate
         val now = System.currentTimeMillis()
-        if (tel.optBoolean("towerDone", false)) {
-            store.markAccountTowerDone(accountId, vnDate)
-        }
-
-        val rawToday = if (tel.has("towerToday") && !tel.isNull("towerToday")) tel.optInt("towerToday", -1) else -1
-        val rawFloor = if (tel.has("towerFloor") && !tel.isNull("towerFloor")) tel.optInt("towerFloor", -1) else -1
-        val progressFloor = if (rawToday >= 0) rawToday else if (rawFloor > 0) rawFloor else -1
-        if (progressFloor >= 0) {
-            rt.towerLatestFloor = maxOf(if (rt.towerLatestFloor >= 0) rt.towerLatestFloor else 0, progressFloor)
-        }
-
-        if (!tel.optBoolean("inTower", false) || progressFloor < 0) return
-
-        if (rt.towerMeasureStartAt == 0L) {
-            rt.towerMeasureStartAt = now
-            rt.towerMeasureStartFloor = progressFloor
+        if (rt.towerTrackDate.isNotEmpty() && rt.towerTrackDate != vnDate) {
+            rt.towerLatestFloor = -1
+            rt.towerMeasureStartAt = 0L
+            rt.towerMeasureStartFloor = -1
             rt.towerLiveFpm = -1.0
             rt.towerSampleReady = false
-            store.updateAccountTowerMetrics(accountId, floorToday = if (rt.towerLatestFloor >= 0) rt.towerLatestFloor else null)
+            rt.lastTowerMetricPersistAt = 0L
+        }
+        rt.towerTrackDate = vnDate
+
+        val towerMax = if (tel.has("towerMax") && !tel.isNull("towerMax") && tel.optInt("towerMax", 0) > 0) {
+            tel.optInt("towerMax", 1000)
+        } else 1000
+        val rawToday = if (tel.has("towerToday") && !tel.isNull("towerToday") && tel.optInt("towerToday", -1) >= 0) {
+            tel.optInt("towerToday", -1).coerceAtMost(towerMax)
+        } else -1
+        val rawAbs = if (tel.has("towerFloor") && !tel.isNull("towerFloor") && tel.optInt("towerFloor", -1) > 0) {
+            tel.optInt("towerFloor", 0)
+        } else -1
+        if (rawAbs > 0) {
+            rt.towerAbsFloor = rawAbs
+        }
+
+        if (tel.optBoolean("towerDone", false) || (rawToday >= 0 && rawToday >= towerMax)) {
+            rt.towerLatestFloor = towerMax
+            store.updateAccountTowerMetrics(
+                accId = accountId,
+                floorToday = towerMax,
+                absFloor = if (rawAbs > 0) rawAbs else null,
+                nowMs = now
+            )
+            store.markAccountTowerDone(accountId, vnDate)
+            return
+        }
+
+        if (rawToday >= 0) {
+            rt.towerLatestFloor = rawToday
+        }
+
+        if (!tel.optBoolean("inTower", false) || rawToday < 0) return
+
+        if (rt.towerMeasureStartAt == 0L || rawToday < rt.towerMeasureStartFloor) {
+            rt.towerMeasureStartAt = now
+            rt.towerMeasureStartFloor = rawToday
+            rt.towerLiveFpm = -1.0
+            rt.towerSampleReady = false
+            store.updateAccountTowerMetrics(
+                accId = accountId,
+                floorToday = rawToday,
+                absFloor = if (rawAbs > 0) rawAbs else null,
+                nowMs = now
+            )
             return
         }
 
         val elapsedMs = now - rt.towerMeasureStartAt
         if (elapsedMs >= TOWER_SAMPLE_MS) {
-            val gained = (progressFloor - rt.towerMeasureStartFloor.coerceAtLeast(0)).coerceAtLeast(0)
-            val fpm = kotlin.math.round((gained.toDouble() / (elapsedMs.toDouble() / 60_000.0)) * 100.0) / 100.0
+            val gained = (rawToday - rt.towerMeasureStartFloor.coerceAtLeast(0)).coerceAtLeast(0)
+            val fpm = (kotlin.math.round((gained.toDouble() / (elapsedMs.toDouble() / 60_000.0)) * 100.0) / 100.0).coerceAtMost(120.0)
             rt.towerLiveFpm = fpm
             rt.towerSampleReady = true
             if (rt.lastTowerMetricPersistAt == 0L || (now - rt.lastTowerMetricPersistAt) >= 60_000L) {
@@ -581,12 +614,19 @@ class CoordinatorService : Service() {
                     accId = accountId,
                     speedFpm = fpm,
                     speedDate = vnDate,
-                    floorToday = if (rt.towerLatestFloor >= 0) rt.towerLatestFloor else null
+                    floorToday = rawToday,
+                    absFloor = if (rawAbs > 0) rawAbs else null,
+                    nowMs = now
                 )
             }
         } else if (rt.lastTowerMetricPersistAt == 0L || (now - rt.lastTowerMetricPersistAt) >= 60_000L) {
             rt.lastTowerMetricPersistAt = now
-            store.updateAccountTowerMetrics(accountId, floorToday = if (rt.towerLatestFloor >= 0) rt.towerLatestFloor else null)
+            store.updateAccountTowerMetrics(
+                accId = accountId,
+                floorToday = rawToday,
+                absFloor = if (rawAbs > 0) rawAbs else null,
+                nowMs = now
+            )
         }
     }
 
@@ -756,6 +796,8 @@ class CoordinatorService : Service() {
         rt.towerMeasureStartAt = 0L
         rt.towerMeasureStartFloor = -1
         rt.towerLatestFloor = -1
+        rt.towerAbsFloor = 0
+        rt.towerTrackDate = ""
         rt.towerLiveFpm = -1.0
         rt.towerSampleReady = false
         rt.lastTowerMetricPersistAt = 0L
@@ -881,10 +923,13 @@ class CoordinatorService : Service() {
         }
     }
 
-    suspend fun stopAccount(accountId: String, gracefulLogout: Boolean = false) {
+    suspend fun stopAccount(accountId: String, gracefulLogout: Boolean = false, allowUyThac: Boolean = true) {
+        val acc = store.getAccount(accountId)
         val rt = runtimeFor(accountId)
         rt.launchGen++
         val slotIdx = rt.slotIndex
+        var uyThacStarted = false
+        val enableUyThac = allowUyThac && (acc?.autoConfig?.uyThacWhenOut != false)
         if (slotIdx in 1..MAX_ACCOUNTS_PER_IP) {
             val sc = slotConns[slotIdx]
             val messenger = sc?.serviceMessenger
@@ -899,10 +944,15 @@ class CoordinatorService : Service() {
                             putString(SlotProtocol.KEY_REQUEST_ID, reqId)
                             putString(SlotProtocol.KEY_ACCOUNT_ID, accountId)
                             putBoolean(SlotProtocol.KEY_GRACEFUL_LOGOUT, gracefulLogout)
+                            putBoolean(SlotProtocol.KEY_ENABLE_UY_THAC, enableUyThac)
                         }
                     }
                     messenger.send(m)
-                    withTimeoutOrNull(8000L) { def.await() }
+                    val replyBundle = withTimeoutOrNull(8000L) { def.await() }
+                    if (replyBundle?.getBoolean(SlotProtocol.KEY_UY_THAC_STARTED, false) == true) {
+                        uyThacStarted = true
+                        store.markAccountUyThac(accountId, System.currentTimeMillis())
+                    }
                 } catch (_: Throwable) {
                     pendingReplies.remove(reqId)
                 }
@@ -918,7 +968,12 @@ class CoordinatorService : Service() {
         rt.phase = "OFFLINE"
         rt.autoInstalled = false
         rt.heapMb = 0.0
-        logMsg(accountId, if (gracefulLogout) "Đã đăng xuất sạch & tắt tab (đổi ca)" else "Đã dừng tài khoản")
+        val stopLog = when {
+            !gracefulLogout -> "Đã dừng tài khoản"
+            uyThacStarted -> "🌙 Đã bật Ủy Thác (Treo máy offline) & tắt tab nhường slot"
+            else -> "Đã đăng xuất sạch & tắt tab (đổi ca)"
+        }
+        logMsg(accountId, stopLog)
         emitState()
     }
 
@@ -1375,7 +1430,7 @@ class CoordinatorService : Service() {
                     if ((clearedDb || timedOutFight || stopIds.contains(acc.id)) && wavePlan.pendingCount > 0) {
                         // Trong 30p Boss HK: xong Boss là out ngay nhường slot (kể cả Giữ chạy & MAIN), KHÔNG gửi Thư làm trễ slot
                         rt.finishingOut = true
-                        stopAccount(acc.id, gracefulLogout = true)
+                        stopAccount(acc.id, gracefulLogout = true, allowUyThac = false)
                         val msg = if (timedOutFight && !clearedDb) {
                             "⏱ [${acc.username}] Đánh Boss HK ${bossWin.label} quá ${maxFightMin}p → tạm đẩy cuối hàng chờ nhường slot!"
                         } else {
@@ -1474,13 +1529,13 @@ class CoordinatorService : Service() {
 
         val latestList = store.listAccounts()
         val pendingDailyCount = latestList.count { accountNeedsPhase1Daily(it, vnClock.vnDate) }
-        val deferTower = pendingDailyCount > 0
-        val nextPhaseTag = if (deferTower) "DAILY" else "TOWER"
+        val deferTower = false
+        val nextPhaseTag = if (pendingDailyCount > 0) "DAILY" else "TOWER"
         if (lastPhaseBanner.isNotEmpty() && lastPhaseBanner != nextPhaseTag) {
             val phaseMsg = if (nextPhaseTag == "TOWER") {
-                "🗼 Pha 1 (HĐ ngày) đã xong 100% → chuyển sang Pha 2: Đua tốc độ Leo Tháp!"
+                "🗼 Pha 1 (HĐ ngày) đã xong 100% → chạy cuốn chiếu & đánh giá tốc độ Leo Tháp!"
             } else {
-                "📋 Pha 1: Đang ưu tiên $pendingDailyCount tài khoản hoàn tất HĐ ngày trước khi Leo Tháp"
+                "📋 Pha 1: Đang chạy $pendingDailyCount tài khoản HĐ ngày (xong acc nào vào tiếp Pha 2 cuốn chiếu ngay)"
             }
             logMsg(null, phaseMsg, "success")
         }
@@ -1506,6 +1561,17 @@ class CoordinatorService : Service() {
 
             val evalRes = evaluateAccountFarmDone(acc, rt, settings, vnClock.vnDate, deferTower = deferTower)
             val dhbSettled = rt.dhbDoneSeenAt == 0L || (System.currentTimeMillis() - rt.dhbDoneSeenAt) >= 15_000L
+            if (!evalRes.done && evalRes.phase1Done && acc.dailyProgress.farmDoneDate != vnClock.vnDate && dhbSettled) {
+                rt.finishingOut = true
+                try {
+                    if (acc.transferConfig.enabled) runTransferForAccount(acc.id)
+                    store.markAccountFarmDone(acc.id, vnClock.vnDate)
+                    logMsg(acc.id, "✅ [${acc.username}] Xong Pha 1 & đã dồn Thư → chạy tiếp luôn Pha 2 Leo Tháp (cuốn chiếu)!", "success")
+                } finally {
+                    rt.finishingOut = false
+                }
+                continue
+            }
             if (evalRes.done && dhbSettled) {
                 when (evalRes.reason) {
                     "DAILY_COMPLETE_DEFER_TOWER" -> {
@@ -1743,7 +1809,8 @@ class CoordinatorService : Service() {
         val plan = buildShiftPlan(accounts, proxyGroups, settings)
         val vnClock = getVnClock()
         val pendingDailySnapCount = accounts.count { accountNeedsPhase1Daily(it, vnClock.vnDate) }
-        val deferTowerSnap = pendingDailySnapCount > 0
+        val deferTowerSnap = false
+        val towerEval = computeTowerSpeedEvaluation(accounts, vnClock.vnDate, System.currentTimeMillis())
 
         val enrichedAccs = JSONArray()
         for (acc in accounts) {
@@ -1754,6 +1821,7 @@ class CoordinatorService : Service() {
                 emptyList()
             }
             val accJson = acc.toJson(maskPassword = true)
+            accJson.put("towerSpeedEval", towerEval.byAccountId[acc.id]?.toJson() ?: JSONObject.NULL)
             accJson.put("runtime", JSONObject().apply {
                 put("status", rt.status)
                 put("phase", rt.phase)
@@ -1768,6 +1836,7 @@ class CoordinatorService : Service() {
                 put("waitingFor", JSONArray(waitingFor))
                 put("towerLiveFpm", rt.towerLiveFpm)
                 put("towerLatestFloor", rt.towerLatestFloor)
+                put("towerAbsFloor", rt.towerAbsFloor)
                 put("towerSampleReady", rt.towerSampleReady)
                 put("heapMb", rt.heapMb)
                 put("startedAt", rt.startedAt ?: JSONObject.NULL)
@@ -1854,6 +1923,9 @@ class CoordinatorService : Service() {
                 put("towerDoneCount", towerDoneCount)
                 put("towerTotalCount", towerAccounts.size)
                 put("topTowerFpm", kotlin.math.round(topTowerFpm * 100.0) / 100.0)
+                put("towerEvalReady", towerEval.evalReady)
+                put("towerEvalHoursLeft", towerEval.hoursUntilReady)
+                put("towerMeasuredCount", towerEval.measuredCount)
                 put("pendingMainMailSweep", pendingMainMailSweep)
                 put("bossHk", bossWin.toJson().apply {
                     put("enabled", settings.bossHkSchedulerEnabled)

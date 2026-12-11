@@ -43,6 +43,8 @@ object SlotProtocol {
     const val KEY_USE_MULTI_PROFILE = "useMultiProfile"
     const val KEY_IMMEDIATE = "immediate"
     const val KEY_GRACEFUL_LOGOUT = "gracefulLogout"
+    const val KEY_ENABLE_UY_THAC = "enableUyThac"
+    const val KEY_UY_THAC_STARTED = "uyThacStarted"
     const val KEY_REQUEST_ID = "requestId"
     const val KEY_TARGET_MAIN_CHAR = "targetMainChar"
 

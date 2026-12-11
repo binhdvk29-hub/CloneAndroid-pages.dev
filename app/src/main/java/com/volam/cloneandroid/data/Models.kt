@@ -49,7 +49,10 @@ data class AutoConfig(
     val onlyTowerHetAction: String = "FARM",
     val onlyTowerStMax: Int = 0,
     val afterTowerHetAction: String = "FARM",
-    val afterTowerStMax: Int = 0
+    val afterTowerStMax: Int = 0,
+    val lienDau: Boolean = false,
+    val lienDauMua: Int = 0,
+    val uyThacWhenOut: Boolean = true
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("on", on)
@@ -91,6 +94,9 @@ data class AutoConfig(
         put("onlyTowerStMax", onlyTowerStMax)
         put("afterTowerHetAction", afterTowerHetAction)
         put("afterTowerStMax", afterTowerStMax)
+        put("lienDau", lienDau)
+        put("lienDauMua", lienDauMua)
+        put("uyThacWhenOut", uyThacWhenOut)
     }
 
     fun mergePatch(patch: JSONObject): AutoConfig {
@@ -142,7 +148,10 @@ data class AutoConfig(
             onlyTowerHetAction = if (patch.has("onlyTowerHetAction")) patch.optString("onlyTowerHetAction", onlyTowerHetAction) else onlyTowerHetAction,
             onlyTowerStMax = if (patch.has("onlyTowerStMax")) patch.optInt("onlyTowerStMax", onlyTowerStMax) else onlyTowerStMax,
             afterTowerHetAction = if (patch.has("afterTowerHetAction")) patch.optString("afterTowerHetAction", afterTowerHetAction) else afterTowerHetAction,
-            afterTowerStMax = if (patch.has("afterTowerStMax")) patch.optInt("afterTowerStMax", afterTowerStMax) else afterTowerStMax
+            afterTowerStMax = if (patch.has("afterTowerStMax")) patch.optInt("afterTowerStMax", afterTowerStMax) else afterTowerStMax,
+            lienDau = if (patch.has("lienDau")) patch.optBoolean("lienDau", lienDau) else lienDau,
+            lienDauMua = if (patch.has("lienDauMua")) patch.optInt("lienDauMua", lienDauMua).coerceIn(0, 20) else lienDauMua,
+            uyThacWhenOut = if (patch.has("uyThacWhenOut")) patch.optBoolean("uyThacWhenOut", uyThacWhenOut) else uyThacWhenOut
         )
     }
 
@@ -287,7 +296,11 @@ data class DailyProgress(
     val towerDoneDate: String = "",
     val towerSpeedFpm: Double = 0.0,
     val towerSpeedDate: String = "",
+    val towerFirstMeasureAt: Long = 0L,
+    val towerSpeedSamples: Int = 0,
     val towerFloorToday: Int = 0,
+    val towerAbsFloor: Int = 0,
+    val lastUyThacAt: Long = 0L,
     val bossHkSlotsDone: List<String> = emptyList(),
     val bossHkKillsDate: String = "",
     val bossHkKillsToday: Int = 0
@@ -297,7 +310,11 @@ data class DailyProgress(
         put("towerDoneDate", towerDoneDate)
         put("towerSpeedFpm", towerSpeedFpm)
         put("towerSpeedDate", towerSpeedDate)
+        put("towerFirstMeasureAt", towerFirstMeasureAt)
+        put("towerSpeedSamples", towerSpeedSamples)
         put("towerFloorToday", towerFloorToday)
+        put("towerAbsFloor", towerAbsFloor)
+        put("lastUyThacAt", lastUyThacAt)
         put("bossHkSlotsDone", JSONArray(bossHkSlotsDone))
         put("bossHkKillsDate", bossHkKillsDate)
         put("bossHkKillsToday", bossHkKillsToday)
@@ -316,7 +333,11 @@ data class DailyProgress(
                 towerDoneDate = obj.optString("towerDoneDate", ""),
                 towerSpeedFpm = if (rawFpm.isFinite() && rawFpm > 0.0) rawFpm else 0.0,
                 towerSpeedDate = obj.optString("towerSpeedDate", ""),
-                towerFloorToday = obj.optInt("towerFloorToday", 0).coerceAtLeast(0),
+                towerFirstMeasureAt = obj.optLong("towerFirstMeasureAt", 0L).coerceAtLeast(0L),
+                towerSpeedSamples = obj.optInt("towerSpeedSamples", 0).coerceAtLeast(0),
+                towerFloorToday = obj.optInt("towerFloorToday", 0).coerceIn(0, 1000),
+                towerAbsFloor = obj.optInt("towerAbsFloor", 0).coerceAtLeast(0),
+                lastUyThacAt = obj.optLong("lastUyThacAt", 0L).coerceAtLeast(0L),
                 bossHkSlotsDone = slots,
                 bossHkKillsDate = obj.optString("bossHkKillsDate", ""),
                 bossHkKillsToday = obj.optInt("bossHkKillsToday", 0).coerceAtLeast(0)
@@ -557,6 +578,8 @@ data class WorkerRuntimeState(
     var towerMeasureStartAt: Long = 0L,
     var towerMeasureStartFloor: Int = -1,
     var towerLatestFloor: Int = -1,
+    var towerAbsFloor: Int = 0,
+    var towerTrackDate: String = "",
     var towerLiveFpm: Double = -1.0,
     var towerSampleReady: Boolean = false,
     var lastTowerMetricPersistAt: Long = 0L

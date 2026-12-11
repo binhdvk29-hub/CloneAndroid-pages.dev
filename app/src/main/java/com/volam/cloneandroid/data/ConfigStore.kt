@@ -417,11 +417,22 @@ class ConfigStore(private val dataDir: File) {
         true
     }
 
+    fun markAccountUyThac(accId: String, ts: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized false
+        val acc = accounts[idx]
+        accounts[idx] = acc.copy(dailyProgress = acc.dailyProgress.copy(lastUyThacAt = ts.coerceAtLeast(0L)))
+        saveLocked()
+        true
+    }
+
     fun updateAccountTowerMetrics(
         accId: String,
         speedFpm: Double? = null,
         speedDate: String = "",
-        floorToday: Int? = null
+        floorToday: Int? = null,
+        absFloor: Int? = null,
+        nowMs: Long = System.currentTimeMillis()
     ): Boolean = synchronized(lock) {
         val idx = accounts.indexOfFirst { it.id == accId }
         if (idx < 0) return@synchronized false
@@ -429,15 +440,24 @@ class ConfigStore(private val dataDir: File) {
         var cur = acc.dailyProgress
         var changed = false
         if (speedFpm != null && speedFpm.isFinite() && speedFpm >= 0.0) {
+            val clean = (kotlin.math.round(speedFpm * 100.0) / 100.0).coerceAtMost(120.0)
             val prev = cur.towerSpeedFpm.coerceAtLeast(0.0)
-            val smoothed = if (prev > 0.0) {
-                kotlin.math.round((0.6 * speedFpm + 0.4 * prev) * 100.0) / 100.0
-            } else {
-                kotlin.math.round(speedFpm * 100.0) / 100.0
-            }
-            if (cur.towerSpeedFpm != smoothed) {
-                cur = cur.copy(towerSpeedFpm = smoothed)
+            if (clean > 0.0) {
+                if (cur.towerFirstMeasureAt <= 0L) {
+                    cur = cur.copy(towerFirstMeasureAt = nowMs)
+                    changed = true
+                }
+                cur = cur.copy(towerSpeedSamples = cur.towerSpeedSamples + 1)
                 changed = true
+                val smoothed = if (prev > 0.0) {
+                    kotlin.math.round((0.65 * prev + 0.35 * clean) * 100.0) / 100.0
+                } else {
+                    clean
+                }
+                if (cur.towerSpeedFpm != smoothed) {
+                    cur = cur.copy(towerSpeedFpm = smoothed)
+                    changed = true
+                }
             }
             if (speedDate.isNotEmpty() && cur.towerSpeedDate != speedDate) {
                 cur = cur.copy(towerSpeedDate = speedDate)
@@ -445,9 +465,15 @@ class ConfigStore(private val dataDir: File) {
             }
         }
         if (floorToday != null && floorToday >= 0) {
-            val nextFloor = maxOf(cur.towerFloorToday, floorToday)
+            val nextFloor = floorToday.coerceAtMost(1000)
             if (nextFloor != cur.towerFloorToday) {
                 cur = cur.copy(towerFloorToday = nextFloor)
+                changed = true
+            }
+        }
+        if (absFloor != null && absFloor > 0) {
+            if (absFloor != cur.towerAbsFloor) {
+                cur = cur.copy(towerAbsFloor = absFloor)
                 changed = true
             }
         }
@@ -482,8 +508,17 @@ class ConfigStore(private val dataDir: File) {
         var count = 0
         for (i in accounts.indices) {
             if (accId != null && accounts[i].id != accId) continue
-            val keepFpm = accounts[i].dailyProgress.towerSpeedFpm.coerceAtLeast(0.0)
-            accounts[i] = accounts[i].copy(dailyProgress = DailyProgress(towerSpeedFpm = keepFpm))
+            val prev = accounts[i].dailyProgress
+            accounts[i] = accounts[i].copy(
+                dailyProgress = DailyProgress(
+                    towerSpeedFpm = prev.towerSpeedFpm.coerceAtLeast(0.0),
+                    towerSpeedDate = prev.towerSpeedDate,
+                    towerFirstMeasureAt = prev.towerFirstMeasureAt.coerceAtLeast(0L),
+                    towerSpeedSamples = prev.towerSpeedSamples.coerceAtLeast(0),
+                    towerAbsFloor = prev.towerAbsFloor.coerceAtLeast(0),
+                    lastUyThacAt = prev.lastUyThacAt.coerceAtLeast(0L)
+                )
+            )
             count++
         }
         if (count > 0) saveLocked()

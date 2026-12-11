@@ -13,6 +13,7 @@ import java.util.TimeZone
 val BOSS_HK_SLOTS_MIN = intArrayOf(12 * 60, 15 * 60 + 30, 19 * 60 + 30, 22 * 60)
 const val BOSS_HK_DURATION_MIN = 30
 const val TOWER_SAMPLE_MS = 3 * 60_000L
+const val TOWER_EVAL_MIN_AGE_MS = 24 * 60 * 60 * 1000L
 const val TOWER_MIN_SPEED_GAIN_RATIO = 1.15
 const val TOWER_MIN_SPEED_GAIN_ABS = 0.5
 const val TOWER_PROTECT_FLOOR = 900
@@ -82,9 +83,116 @@ data class GroupShiftPlan(
 
 data class FarmDoneEval(
     val done: Boolean,
+    val phase1Done: Boolean = false,
     val reason: String,
     val waitingFor: List<String> = emptyList()
 )
+
+data class TowerSpeedEvalEntry(
+    val fpm: Double,
+    val rank: Int,
+    val totalRanked: Int,
+    val tier: String,
+    val label: String
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("fpm", fpm)
+        put("rank", rank)
+        put("totalRanked", totalRanked)
+        put("tier", tier)
+        put("label", label)
+    }
+}
+
+data class TowerSpeedEvaluation(
+    val evalReady: Boolean,
+    val earliestMeasureAt: Long,
+    val hoursUntilReady: Int,
+    val measuredCount: Int,
+    val byAccountId: Map<String, TowerSpeedEvalEntry>
+)
+
+fun computeTowerSpeedEvaluation(
+    accounts: List<AccountRecord>,
+    vnDate: String,
+    nowMs: Long = System.currentTimeMillis()
+): TowerSpeedEvaluation {
+    val towerAccounts = accounts.filter { it.enabled && accountWantsTower(it) }
+    var earliestMeasureAt = 0L
+    var hasPriorDay = false
+    val ranked = mutableListOf<Pair<AccountRecord, Double>>()
+
+    for (acc in towerAccounts) {
+        val dp = acc.dailyProgress
+        val fpm = dp.towerSpeedFpm.coerceAtLeast(0.0)
+        val firstAt = dp.towerFirstMeasureAt.coerceAtLeast(0L)
+        if (firstAt > 0L && (earliestMeasureAt == 0L || firstAt < earliestMeasureAt)) {
+            earliestMeasureAt = firstAt
+        }
+        if (vnDate.isNotEmpty() && dp.towerSpeedDate.isNotEmpty() && dp.towerSpeedDate < vnDate && fpm > 0.0) {
+            hasPriorDay = true
+        }
+        if (fpm > 0.0) {
+            ranked.add(acc to fpm)
+        }
+    }
+
+    val evalReady = hasPriorDay || (earliestMeasureAt > 0L && (nowMs - earliestMeasureAt) >= TOWER_EVAL_MIN_AGE_MS)
+    val hoursUntilReady = if (evalReady) {
+        0
+    } else if (earliestMeasureAt > 0L) {
+        maxOf(1, kotlin.math.ceil((TOWER_EVAL_MIN_AGE_MS - (nowMs - earliestMeasureAt)) / 3_600_000.0).toInt())
+    } else {
+        24
+    }
+
+    ranked.sortByDescending { it.second }
+    val totalRanked = ranked.size
+    val byId = LinkedHashMap<String, TowerSpeedEvalEntry>()
+    val cut = if (totalRanked >= 3) maxOf(1, kotlin.math.round(totalRanked / 3.0).toInt()) else 1
+
+    for (i in ranked.indices) {
+        val (acc, fpm) = ranked[i]
+        val rank = i + 1
+        val tier: String
+        val label: String
+        if (!evalReady) {
+            tier = "MEASURING"
+            label = "📊 Đang đo (${fpm}t/p)"
+        } else if (totalRanked == 1) {
+            tier = "FAST"
+            label = "🚀 Nhanh #1 (${fpm}t/p)"
+        } else if (totalRanked == 2) {
+            if (rank == 1) {
+                tier = "FAST"
+                label = "🚀 Nhanh #1 (${fpm}t/p)"
+            } else {
+                tier = "SLOW"
+                label = "🐢 Chậm #2 (${fpm}t/p)"
+            }
+        } else {
+            if (rank <= cut) {
+                tier = "FAST"
+                label = "🚀 Nhanh #$rank (${fpm}t/p)"
+            } else if (rank > totalRanked - cut) {
+                tier = "SLOW"
+                label = "🐢 Chậm #$rank (${fpm}t/p)"
+            } else {
+                tier = "MEDIUM"
+                label = "⚡ TB #$rank (${fpm}t/p)"
+            }
+        }
+        byId[acc.id] = TowerSpeedEvalEntry(fpm = fpm, rank = rank, totalRanked = totalRanked, tier = tier, label = label)
+    }
+
+    return TowerSpeedEvaluation(
+        evalReady = evalReady,
+        earliestMeasureAt = earliestMeasureAt,
+        hoursUntilReady = hoursUntilReady,
+        measuredCount = totalRanked,
+        byAccountId = byId
+    )
+}
 
 data class QueuedStartItem(
     val account: AccountRecord,
@@ -325,43 +433,43 @@ fun evaluateAccountFarmDone(
 
     if (account.dailyProgress.farmDoneDate.isNotEmpty() && account.dailyProgress.farmDoneDate == vnDate) {
         if (!wantsTower || towerDonePersisted || deferTower) {
-            return FarmDoneEval(done = true, reason = "ALREADY_DONE", waitingFor = emptyList())
+            return FarmDoneEval(done = true, phase1Done = true, reason = "ALREADY_DONE", waitingFor = emptyList())
         }
         if (runtime == null || runtime.status != "RUNNING" || !runtime.autoInstalled) {
-            return FarmDoneEval(done = false, reason = "NOT_READY")
+            return FarmDoneEval(done = false, phase1Done = true, reason = "NOT_READY")
         }
-        val startedAtTower = runtime.startedAt ?: return FarmDoneEval(done = false, reason = "SETTLING")
+        val startedAtTower = runtime.startedAt ?: return FarmDoneEval(done = false, phase1Done = true, reason = "SETTLING")
         val maxMsTower = settings.maxMinutesPerAccount.coerceAtLeast(15) * 60_000L
         if ((nowMs - startedAtTower) >= maxMsTower) {
-            return FarmDoneEval(done = true, reason = "TIMEOUT", waitingFor = emptyList())
+            return FarmDoneEval(done = true, phase1Done = true, reason = "TIMEOUT", waitingFor = emptyList())
         }
         val telTower = runtime.telemetry
         if ((nowMs - startedAtTower) < 60_000L || !telTower.has("dtDone")) {
-            return FarmDoneEval(done = false, reason = "SETTLING")
+            return FarmDoneEval(done = false, phase1Done = true, reason = "SETTLING")
         }
         return if (telTower.optBoolean("towerDone", false)) {
-            FarmDoneEval(done = true, reason = "TOWER_COMPLETE", waitingFor = emptyList())
+            FarmDoneEval(done = true, phase1Done = true, reason = "TOWER_COMPLETE", waitingFor = emptyList())
         } else {
-            FarmDoneEval(done = false, reason = "TOWER_CLIMBING", waitingFor = listOf("Leo Tháp"))
+            FarmDoneEval(done = false, phase1Done = true, reason = "TOWER_CLIMBING", waitingFor = listOf("Leo Tháp"))
         }
     }
     if (runtime == null || runtime.status != "RUNNING" || !runtime.autoInstalled) {
-        return FarmDoneEval(done = false, reason = "NOT_READY")
+        return FarmDoneEval(done = false, phase1Done = false, reason = "NOT_READY")
     }
 
-    val startedAt = runtime.startedAt ?: return FarmDoneEval(done = false, reason = "SETTLING")
+    val startedAt = runtime.startedAt ?: return FarmDoneEval(done = false, phase1Done = false, reason = "SETTLING")
     val maxMs = settings.maxMinutesPerAccount.coerceAtLeast(15) * 60_000L
     if ((nowMs - startedAt) >= maxMs) {
-        return FarmDoneEval(done = true, reason = "TIMEOUT", waitingFor = emptyList())
+        return FarmDoneEval(done = true, phase1Done = false, reason = "TIMEOUT", waitingFor = emptyList())
     }
 
     val tel = runtime.telemetry
     if ((nowMs - startedAt) < 60_000L || !tel.has("dtDone")) {
-        return FarmDoneEval(done = false, reason = "SETTLING")
+        return FarmDoneEval(done = false, phase1Done = false, reason = "SETTLING")
     }
 
     if (deferTower && onlyTower) {
-        return FarmDoneEval(done = true, reason = "DEFER_ONLY_TOWER", waitingFor = emptyList())
+        return FarmDoneEval(done = true, phase1Done = true, reason = "DEFER_ONLY_TOWER", waitingFor = emptyList())
     }
 
     val ac = account.autoConfig
@@ -398,6 +506,8 @@ fun evaluateAccountFarmDone(
         tel.optBoolean("dhbUnavailable", false) ||
         tel.optString("daiHongBao", "").startsWith("1/")
     val dhbOpenedOk = onlyTower || !ac.dungDaiHongBao || tel.optInt("dhbInBag", 0) == 0
+    val ldOk = onlyTower || !ac.lienDau || lowLevel || tel.optBoolean("lienDauDone", false)
+    val phase1Done = dtOk && pbOk && knbOk && dhbExchangedOk && dhbOpenedOk && ldOk
     val effectiveNeedTower = needsTower && !deferTower
     val towerOk = !effectiveNeedTower || towerDonePersisted || tel.optBoolean("towerDone", false)
 
@@ -407,6 +517,7 @@ fun evaluateAccountFarmDone(
     if (!knbOk) waitingFor.add("KNB")
     if (!dhbExchangedOk) waitingFor.add("ĐHB")
     if (!dhbOpenedOk) waitingFor.add("Mở ĐHB")
+    if (!ldOk) waitingFor.add("Liên Đấu")
     if (!towerOk) waitingFor.add("Leo Tháp")
 
     return if (waitingFor.isEmpty()) {
@@ -415,9 +526,10 @@ fun evaluateAccountFarmDone(
             needsTower -> "TOWER_COMPLETE"
             else -> "COMPLETE"
         }
-        FarmDoneEval(done = true, reason = completeReason, waitingFor = emptyList())
+        FarmDoneEval(done = true, phase1Done = phase1Done, reason = completeReason, waitingFor = emptyList())
     } else {
-        FarmDoneEval(done = false, reason = "IN_PROGRESS", waitingFor = waitingFor)
+        val reason = if (phase1Done && afterTower && !towerOk && !deferTower) "TOWER_CLIMBING" else "IN_PROGRESS"
+        FarmDoneEval(done = false, phase1Done = phase1Done, reason = reason, waitingFor = waitingFor)
     }
 }
 
@@ -447,6 +559,7 @@ fun selectNextAccountsForDynamicQueue(
     }
 
     val remainingTodayCount = accounts.count { accountNeedsPhase1Daily(it, vnDate) }
+    val evalInfo = computeTowerSpeedEvaluation(accounts, vnDate, nowMs)
     val inTowerPhase = remainingTodayCount == 0
     val eligibleIdle = accounts.filter { it.enabled && !activeIds.contains(it.id) }
     val seen = HashSet<String>()
@@ -485,32 +598,32 @@ fun selectNextAccountsForDynamicQueue(
             }
         }
     }
-    // 5. Phase 2: Once ALL daily tasks are complete, launch Tower climbers fastest-first
-    if (inTowerPhase) {
-        fun towerRankScore(acc: AccountRecord): Double {
-            val fpm = acc.dailyProgress.towerSpeedFpm
-            val measuredDate = acc.dailyProgress.towerSpeedDate
-            return when {
-                fpm > 0.0 -> fpm
-                measuredDate.isEmpty() -> Double.POSITIVE_INFINITY
-                else -> 0.0
-            }
+    // 5. Phase 2 (Cuốn chiếu liên tục): nạp thẳng acc Leo Tháp vào slot trống không cần chờ các acc khác xong Pha 1
+    fun towerRankScore(acc: AccountRecord): Double {
+        val fpm = acc.dailyProgress.towerSpeedFpm
+        val measuredDate = acc.dailyProgress.towerSpeedDate
+        return when {
+            fpm > 0.0 -> fpm
+            measuredDate.isEmpty() -> Double.POSITIVE_INFINITY
+            else -> 0.0
         }
-        val towerCandidates = eligibleIdle.withIndex()
-            .filter { (_, acc) -> !seen.contains(acc.id) && accountWantsTower(acc) && acc.dailyProgress.towerDoneDate != vnDate }
-            .sortedWith { a, b ->
-                val coolA = if ((towerSlowCooldownUntil[a.value.id] ?: 0L) > nowMs) 1 else 0
-                val coolB = if ((towerSlowCooldownUntil[b.value.id] ?: 0L) > nowMs) 1 else 0
-                if (coolA != coolB) return@sortedWith coolA - coolB
+    }
+    val towerCandidates = eligibleIdle.withIndex()
+        .filter { (_, acc) -> !seen.contains(acc.id) && accountWantsTower(acc) && acc.dailyProgress.towerDoneDate != vnDate }
+        .sortedWith { a, b ->
+            val coolA = if ((towerSlowCooldownUntil[a.value.id] ?: 0L) > nowMs) 1 else 0
+            val coolB = if ((towerSlowCooldownUntil[b.value.id] ?: 0L) > nowMs) 1 else 0
+            if (coolA != coolB) return@sortedWith coolA - coolB
+            if (evalInfo.evalReady) {
                 val sA = towerRankScore(a.value)
                 val sB = towerRankScore(b.value)
                 if (sA != sB) return@sortedWith sB.compareTo(sA)
-                a.index - b.index
             }
-        for (item in towerCandidates) {
-            seen.add(item.value.id)
-            ordered.add(QueuedStartItem(item.value, mailSweepOnly = false))
+            a.index - b.index
         }
+    for (item in towerCandidates) {
+        seen.add(item.value.id)
+        ordered.add(QueuedStartItem(item.value, mailSweepOnly = false))
     }
 
     val toStart = mutableListOf<QueuedStartItem>()
@@ -539,7 +652,8 @@ fun selectTowerSpeedSwapPlan(
     towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
     nowMs: Long = System.currentTimeMillis()
 ): TowerSwapPlan {
-    if (accounts.any { accountNeedsPhase1Daily(it, vnDate) }) {
+    val evalInfo = computeTowerSpeedEvaluation(accounts, vnDate, nowMs)
+    if (!evalInfo.evalReady) {
         return TowerSwapPlan(emptyList())
     }
 
