@@ -228,6 +228,97 @@ class ConfigStore(private val dataDir: File) {
         saveLocked()
     }
 
+    fun reorderAccounts(
+        orderedIds: List<String>? = null,
+        accountId: String = "",
+        direction: String = "",
+        targetIndex: Int? = null,
+        sortBy: String = ""
+    ): List<AccountRecord> = synchronized(lock) {
+        if (accounts.size <= 1) return@synchronized accounts.toList()
+        val prevIds = accounts.map { it.id }
+        var next: MutableList<AccountRecord> = accounts.toMutableList()
+
+        if (!orderedIds.isNullOrEmpty()) {
+            val byId = accounts.associateBy { it.id }
+            val seen = HashSet<String>()
+            val reordered = ArrayList<AccountRecord>(accounts.size)
+            for (rawId in orderedIds) {
+                val id = rawId.trim()
+                if (id.isNotEmpty() && !seen.contains(id) && byId.containsKey(id)) {
+                    seen.add(id)
+                    reordered.add(byId[id]!!)
+                }
+            }
+            for (acc in accounts) {
+                if (!seen.contains(acc.id)) reordered.add(acc)
+            }
+            next = reordered
+        } else if (sortBy.isNotBlank()) {
+            val key = sortBy.trim().lowercase()
+            next = accounts.withIndex().sortedWith { a, b ->
+                when (key) {
+                    "role_keep" -> {
+                        val rA = when {
+                            a.value.role == "MAIN" -> 0
+                            a.value.keepRunningAfterDaily -> 1
+                            else -> 2
+                        }
+                        val rB = when {
+                            b.value.role == "MAIN" -> 0
+                            b.value.keepRunningAfterDaily -> 1
+                            else -> 2
+                        }
+                        if (rA != rB) rA - rB else a.index - b.index
+                    }
+                    "username" -> {
+                        val uDiff = a.value.username.lowercase().compareTo(b.value.username.lowercase())
+                        if (uDiff != 0) uDiff else a.index - b.index
+                    }
+                    "proxy" -> {
+                        val pa = a.value.proxyGroupId.ifBlank { "direct" }
+                        val pb = b.value.proxyGroupId.ifBlank { "direct" }
+                        val rA = if (pa == "direct") 0 else 1
+                        val rB = if (pb == "direct") 0 else 1
+                        when {
+                            rA != rB -> rA - rB
+                            pa != pb -> pa.compareTo(pb)
+                            else -> a.index - b.index
+                        }
+                    }
+                    else -> a.index - b.index
+                }
+            }.map { it.value }.toMutableList()
+        } else if (accountId.isNotBlank()) {
+            val idx = accounts.indexOfFirst { it.id == accountId }
+            if (idx >= 0) {
+                val toIdx = if (targetIndex != null) {
+                    targetIndex.coerceIn(0, accounts.size - 1)
+                } else {
+                    when (direction.trim().lowercase()) {
+                        "up" -> (idx - 1).coerceAtLeast(0)
+                        "down" -> (idx + 1).coerceAtMost(accounts.size - 1)
+                        "top" -> 0
+                        "bottom" -> accounts.size - 1
+                        else -> idx
+                    }
+                }
+                if (toIdx != idx) {
+                    val moved = next.removeAt(idx)
+                    next.add(toIdx, moved)
+                }
+            }
+        }
+
+        val changed = next.size == prevIds.size && next.indices.any { next[it].id != prevIds[it] }
+        if (changed) {
+            accounts.clear()
+            accounts.addAll(next)
+            saveLocked()
+        }
+        accounts.toList()
+    }
+
     fun applyPreset(
         autoPatch: JSONObject?,
         transferPatch: JSONObject? = null,

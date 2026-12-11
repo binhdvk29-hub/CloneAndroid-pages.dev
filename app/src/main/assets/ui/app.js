@@ -8,6 +8,8 @@ let state = {
 };
 
 let editMode = { kind: 'account', accountId: null };
+let pinRunningTop = false;
+try { pinRunningTop = localStorage.getItem('vlm_pin_running_top') === '1'; } catch {}
 
 async function api(url, method = 'GET', body = null) {
   const opts = { method, headers: {} };
@@ -119,13 +121,28 @@ function renderAll() {
     `;
   }).join('');
 
+  const chkPinEl = document.getElementById('chkPinRunningTop');
+  if (chkPinEl) chkPinEl.checked = pinRunningTop;
   document.getElementById('accCountHint').textContent = `${accounts.length} tài khoản`;
 
+  const savedIdxMap = new Map(accounts.map((a, i) => [a.id, i]));
+  const isOnlineStatus = (st) => ['RUNNING', 'LOGGING_IN', 'STARTING', 'TRANSFERRING', 'PAUSED_VISIBLE'].includes(st);
+  const displayAccounts = pinRunningTop
+    ? [...accounts].sort((a, b) => {
+        const oa = isOnlineStatus(a.runtime?.status) ? 0 : 1;
+        const ob = isOnlineStatus(b.runtime?.status) ? 0 : 1;
+        if (oa !== ob) return oa - ob;
+        return (savedIdxMap.get(a.id) ?? 0) - (savedIdxMap.get(b.id) ?? 0);
+      })
+    : accounts;
+
   const pxMap = new Map((state.proxyGroups || []).map((g) => [g.id, g]));
-  document.getElementById('accountsTbody').innerHTML = accounts.map((acc) => {
+  document.getElementById('accountsTbody').innerHTML = displayAccounts.map((acc) => {
     const rt = acc.runtime || {};
     const px = pxMap.get(acc.proxyGroupId || 'direct');
     const isOnline = ['RUNNING', 'LOGGING_IN', 'STARTING', 'TRANSFERRING'].includes(rt.status);
+    const savedIdx = savedIdxMap.get(acc.id) ?? 0;
+    const lockMove = pinRunningTop;
     const vnDate = state.queueSummary?.vnDate || '';
     const isDoneToday = Boolean(vnDate && acc.dailyProgress?.farmDoneDate === vnDate);
     const tel = rt.telemetry || {};
@@ -147,7 +164,16 @@ function renderAll() {
     const slotLabel = rt.slotIndex ? ` (slot ${rt.slotIndex})` : '';
 
     return `
-      <tr>
+      <tr data-acc-id="${esc(acc.id)}">
+        <td style="white-space:nowrap;">
+          <div style="display:flex;align-items:center;gap:4px;">
+            <span class="muted" style="min-width:18px;font-weight:700">${savedIdx + 1}</span>
+            <div style="display:flex;flex-direction:column;gap:2px;">
+              <button class="sm" style="padding:1px 6px;line-height:1.15;font-size:10px" data-act="move-up" data-id="${esc(acc.id)}" ${(lockMove || savedIdx === 0) ? 'disabled' : ''}>▲</button>
+              <button class="sm" style="padding:1px 6px;line-height:1.15;font-size:10px" data-act="move-down" data-id="${esc(acc.id)}" ${(lockMove || savedIdx >= accounts.length - 1) ? 'disabled' : ''}>▼</button>
+            </div>
+          </div>
+        </td>
         <td><span class="badge ${acc.role === 'MAIN' ? 'b-main' : 'b-clone'}">${acc.role}</span></td>
         <td>
           <div><b>${esc(acc.username)}</b> ${acc.charName ? `— <span style="color:#fbbf24">${esc(acc.charName)}</span>` : (acc.role === 'MAIN' ? `<span style="color:#fbbf24;font-size:11px"> (⏳ Chưa có tên NV)</span>` : '')}</div>
@@ -842,13 +868,33 @@ document.getElementById('accountsTbody').addEventListener('change', async (ev) =
   }
 });
 
+document.getElementById('chkPinRunningTop')?.addEventListener('change', (ev) => {
+  pinRunningTop = Boolean(ev.target.checked);
+  try { localStorage.setItem('vlm_pin_running_top', pinRunningTop ? '1' : '0'); } catch {}
+  render();
+});
+
+document.getElementById('selQuickSort')?.addEventListener('change', async (ev) => {
+  const sortBy = ev.target.value;
+  if (!sortBy) return;
+  try {
+    await api('/api/accounts/reorder', 'POST', { sortBy });
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    ev.target.value = '';
+  }
+});
+
 document.getElementById('accountsTbody').addEventListener('click', async (ev) => {
   const btn = ev.target.closest('button[data-act]');
   if (!btn) return;
   const act = btn.dataset.act;
   const id = btn.dataset.id;
   try {
-    if (act === 'start') await api(`/api/accounts/${encodeURIComponent(id)}/start`, 'POST');
+    if (act === 'move-up') await api('/api/accounts/reorder', 'POST', { accountId: id, direction: 'up' });
+    else if (act === 'move-down') await api('/api/accounts/reorder', 'POST', { accountId: id, direction: 'down' });
+    else if (act === 'start') await api(`/api/accounts/${encodeURIComponent(id)}/start`, 'POST');
     else if (act === 'stop') await api(`/api/accounts/${encodeURIComponent(id)}/stop`, 'POST');
     else if (act === 'visible') await api(`/api/accounts/${encodeURIComponent(id)}/visible`, 'POST');
     else if (act === 'scan-name') {

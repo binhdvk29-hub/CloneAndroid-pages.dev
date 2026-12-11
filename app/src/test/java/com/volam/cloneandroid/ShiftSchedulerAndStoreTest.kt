@@ -637,5 +637,15 @@ class ShiftSchedulerAndStoreTest {
         assertEquals("TenMoi", u1.charName)
         assertTrue(u1.keepRunningAfterDaily)
         assertEquals("2026-12-11", u1.dailyProgress.farmDoneDate)
+
+        // Reorder accounts by direction, sortBy, and orderedIds
+        reloaded.reorderAccounts(accountId = id1, direction = "down")
+        assertEquals(listOf("u2", "u1", "u3"), reloaded.listAccounts().map { it.username })
+        reloaded.reorderAccounts(sortBy = "username")
+        assertEquals(listOf("u1", "u2", "u3"), reloaded.listAccounts().map { it.username })
+        val curIds = reloaded.listAccounts().map { it.id }
+        reloaded.reorderAccounts(orderedIds = listOf(curIds[2], curIds[0], curIds[1]))
+        val afterReorder = ConfigStore(dir).apply { load() }
+        assertEquals(listOf("u3", "u1", "u2"), afterReorder.listAccounts().map { it.username })
     }
 }

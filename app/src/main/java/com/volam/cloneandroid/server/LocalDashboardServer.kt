@@ -371,6 +371,25 @@ class LocalDashboardServer(
             })
             return
         }
+        if (method == "POST" && p == "/api/accounts/reorder") {
+            val idsArr = body.optJSONArray("orderedIds")
+            val orderedIds = if (idsArr != null) {
+                (0 until idsArr.length()).mapNotNull { idsArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            } else null
+            val targetIndex = if (body.has("targetIndex") && !body.isNull("targetIndex")) {
+                body.optInt("targetIndex")
+            } else null
+            val list = store.reorderAccounts(
+                orderedIds = orderedIds,
+                accountId = body.optString("accountId", ""),
+                direction = body.optString("direction", ""),
+                targetIndex = targetIndex,
+                sortBy = body.optString("sortBy", "")
+            )
+            broadcastSse("state", coordinator.getDashboardSnapshot().toString())
+            sendJson(out, 200, JSONObject().put("ok", true).put("count", list.size))
+            return
+        }
         if (method == "POST" && p == "/api/accounts/preset") {
             val scope = if (body.optString("scope", "CLONE").equals("ALL", ignoreCase = true)) "ALL" else "CLONE"
             val idsArr = body.optJSONArray("accountIds")
