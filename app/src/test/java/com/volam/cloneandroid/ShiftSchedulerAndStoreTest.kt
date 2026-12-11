@@ -13,6 +13,7 @@ import com.volam.cloneandroid.core.normalizeSlotId
 import com.volam.cloneandroid.core.selectBossHkWavePlan
 import com.volam.cloneandroid.core.selectNextAccountsForDynamicQueue
 import com.volam.cloneandroid.core.selectTowerSpeedSwapPlan
+import com.volam.cloneandroid.ui.InspectActivity
 import com.volam.cloneandroid.data.AccountRecord
 import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.ConfigStore
@@ -895,5 +896,24 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(resDone.phase1Done)
         assertEquals("COMPLETE", resDone.reason)
         assertTrue(resDone.waitingFor.isEmpty())
+    }
+
+    @Test
+    fun inspectActivityBridgeConstantsAndLienDauKnbkPriorityExist() {
+        assertEquals("com.volam.cloneandroid.ACTION_INSPECT_BRIDGE", InspectActivity.ACTION_INSPECT_BRIDGE)
+        assertEquals("com.volam.cloneandroid.ACTION_INSPECT_PUSH_CFG", InspectActivity.ACTION_INSPECT_PUSH_CFG)
+        assertEquals("autoConfigJson", InspectActivity.EXTRA_AUTO_CONFIG_JSON)
+        assertEquals("tabIndex", InspectActivity.EXTRA_TAB_INDEX)
+
+        val assetFile = listOf(
+            File("app/src/main/assets/js/autopilot-template.js"),
+            File("src/main/assets/js/autopilot-template.js")
+        ).firstOrNull { it.exists() }
+        assertNotNull(assetFile)
+        val tpl = assetFile!!.readText(Charsets.UTF_8)
+        assertTrue(tpl.contains("function getLienDauKnbkReserve("))
+        val ldPos = tpl.indexOf("[lienDau, 'lienDau']")
+        val dtPos = tpl.indexOf("[daTau, 'daTau']")
+        assertTrue(ldPos > 0 && dtPos > ldPos)
     }
 }

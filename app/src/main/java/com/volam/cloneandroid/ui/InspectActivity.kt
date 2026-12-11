@@ -2,7 +2,10 @@ package com.volam.cloneandroid.ui
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Bundle
@@ -13,6 +16,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -21,10 +25,11 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
-import com.volam.cloneandroid.core.CoordinatorService
+import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.DEFAULT_GAME_URL
 import com.volam.cloneandroid.inject.JsScripts
 import org.json.JSONObject
@@ -33,6 +38,8 @@ class InspectActivity : Activity() {
 
     companion object {
         const val ACTION_INSPECT_CLOSED = "com.volam.cloneandroid.ACTION_INSPECT_CLOSED"
+        const val ACTION_INSPECT_BRIDGE = "com.volam.cloneandroid.ACTION_INSPECT_BRIDGE"
+        const val ACTION_INSPECT_PUSH_CFG = "com.volam.cloneandroid.ACTION_INSPECT_PUSH_CFG"
         const val EXTRA_ACCOUNT_ID = "accountId"
         const val EXTRA_USERNAME = "username"
         const val EXTRA_PASSWORD = "password"
@@ -44,24 +51,108 @@ class InspectActivity : Activity() {
         const val EXTRA_COOKIES = "cookies"
         const val EXTRA_LOCAL_JSON = "localJson"
         const val EXTRA_SESSION_JSON = "sessionJson"
+        const val EXTRA_AUTO_CONFIG_JSON = "autoConfigJson"
+        const val EXTRA_TAB_INDEX = "tabIndex"
         const val EXTRA_WAS_RUNNING = "wasRunning"
         const val EXTRA_UPDATED_LOCAL_JSON = "updatedLocalJson"
+        const val EXTRA_BRIDGE_PAYLOAD = "bridgePayload"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var webView: WebView? = null
     private var accountId: String = ""
+    private var tabIndex: Int = 0
     private var wasRunning: Boolean = false
     private var proxyUser: String = ""
     private var proxyPass: String = ""
     private var closedNotified: Boolean = false
     private var autoStepAttempt: Int = 0
+    private var autoInjected: Boolean = false
+    private var autoEnabled: Boolean = true
+    private var baseAutoConfig: AutoConfig = AutoConfig()
+    private var autoToggleBtn: Button? = null
+
+    private inner class InspectBridge {
+        @JavascriptInterface
+        fun onGameLog(tab: Int, formatted: String?) {
+            val payload = JSONObject().apply {
+                put("type", "gameLog")
+                put("tab", tab)
+                put("accountId", accountId)
+                put("data", formatted ?: "")
+            }.toString()
+            emitBridge(payload)
+        }
+
+        @JavascriptInterface
+        fun onLiveTelemetry(tab: Int, jsonStr: String?) {
+            val dataObj = try {
+                JSONObject(jsonStr ?: "{}")
+            } catch (_: Exception) {
+                JSONObject().put("raw", jsonStr ?: "")
+            }
+            val payload = JSONObject().apply {
+                put("type", "telemetry")
+                put("tab", tab)
+                put("accountId", accountId)
+                put("data", dataObj)
+            }.toString()
+            emitBridge(payload)
+        }
+
+        @JavascriptInterface
+        fun onBridgeEvent(rawJson: String?) {
+            if (!rawJson.isNullOrBlank()) {
+                emitBridge(rawJson)
+            }
+        }
+    }
+
+    private fun emitBridge(payload: String) {
+        if (closedNotified || accountId.isEmpty()) return
+        try {
+            sendBroadcast(Intent(ACTION_INSPECT_BRIDGE).setPackage(packageName).apply {
+                putExtra(EXTRA_ACCOUNT_ID, accountId)
+                putExtra(EXTRA_BRIDGE_PAYLOAD, payload)
+            })
+        } catch (_: Throwable) {}
+    }
+
+    private val pushCfgReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_INSPECT_PUSH_CFG) return
+            if (intent.getStringExtra(EXTRA_ACCOUNT_ID) != accountId) return
+            val cfgStr = intent.getStringExtra(EXTRA_AUTO_CONFIG_JSON) ?: return
+            try {
+                baseAutoConfig = AutoConfig.fromJson(JSONObject(cfgStr))
+                autoEnabled = baseAutoConfig.on
+                updateAutoToggleVisual()
+                val visibleCfg = baseAutoConfig.copy(on = autoEnabled, treoMayToiManHinh = false)
+                val pushJs = JsScripts.buildPushAutoConfigScript(visibleCfg, immediate = true)
+                webView?.evaluateJavascript(pushJs, null)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun updateAutoToggleVisual() {
+        val btn = autoToggleBtn ?: return
+        if (autoEnabled) {
+            btn.text = "🤖 Auto: BẬT"
+            btn.setBackgroundColor(Color.parseColor("#14532d"))
+            btn.setTextColor(Color.parseColor("#86efac"))
+        } else {
+            btn.text = "⏸ Auto: TẮT"
+            btn.setBackgroundColor(Color.parseColor("#374151"))
+            btn.setTextColor(Color.parseColor("#d1d5db"))
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         accountId = intent.getStringExtra(EXTRA_ACCOUNT_ID) ?: ""
+        tabIndex = intent.getIntExtra(EXTRA_TAB_INDEX, 0)
         val username = intent.getStringExtra(EXTRA_USERNAME) ?: ""
         val password = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
         val charName = intent.getStringExtra(EXTRA_CHAR_NAME) ?: ""
@@ -72,7 +163,21 @@ class InspectActivity : Activity() {
         val cookies = intent.getStringExtra(EXTRA_COOKIES) ?: ""
         val localJson = intent.getStringExtra(EXTRA_LOCAL_JSON) ?: "{}"
         val sessionJson = intent.getStringExtra(EXTRA_SESSION_JSON) ?: "{}"
+        val autoCfgStr = intent.getStringExtra(EXTRA_AUTO_CONFIG_JSON)
+        baseAutoConfig = try {
+            if (!autoCfgStr.isNullOrBlank()) AutoConfig.fromJson(JSONObject(autoCfgStr)) else AutoConfig()
+        } catch (_: Exception) {
+            AutoConfig()
+        }
+        autoEnabled = baseAutoConfig.on
         wasRunning = intent.getBooleanExtra(EXTRA_WAS_RUNNING, false)
+
+        ContextCompat.registerReceiver(
+            this,
+            pushCfgReceiver,
+            IntentFilter(ACTION_INSPECT_PUSH_CFG),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -97,6 +202,20 @@ class InspectActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
+        val toggleBtn = Button(this).apply {
+            setOnClickListener {
+                autoEnabled = !autoEnabled
+                updateAutoToggleVisual()
+                val pushJs = JsScripts.buildPushAutoConfigScript(
+                    baseAutoConfig.copy(on = autoEnabled, treoMayToiManHinh = false),
+                    immediate = true
+                )
+                webView?.evaluateJavascript(pushJs, null)
+            }
+        }
+        autoToggleBtn = toggleBtn
+        updateAutoToggleVisual()
+
         val reloadBtn = Button(this).apply {
             text = "🔄 Tải lại"
             setOnClickListener { webView?.reload() }
@@ -108,6 +227,7 @@ class InspectActivity : Activity() {
         }
 
         bar.addView(titleTv)
+        bar.addView(toggleBtn)
         bar.addView(reloadBtn)
         bar.addView(backBtn)
 
@@ -175,9 +295,12 @@ class InspectActivity : Activity() {
         }
         cm.flush()
 
+        val accQuote = JSONObject.quote(accountId)
         val injectStorageScript = """
             (function(){try{
               window.__pcVisibleInspect = true;
+              window.__pcTabIndex = $tabIndex;
+              window.__pcAccountId = $accQuote;
               var dl = $localJson;
               if (dl && typeof dl === 'object') {
                 for (var k in dl) if (Object.prototype.hasOwnProperty.call(dl, k)) {
@@ -192,13 +315,45 @@ class InspectActivity : Activity() {
               if (ds && typeof ds === 'object') {
                 for (var s in ds) if (Object.prototype.hasOwnProperty.call(ds, s)) sessionStorage.setItem(s, ds[s]);
               }
+              if (!window.__pcInspectMsgInstalled) {
+                window.__pcInspectMsgInstalled = true;
+                var lastStAt = 0, lastKnb = null, lastGold = null;
+                window.__pcCharName = window.__pcCharName || '';
+                window.addEventListener('message', function(e) {
+                  try {
+                    var d = e && e.data;
+                    if (!d || typeof d !== 'object' || e.source !== window) return;
+                    if (d.vlm === 'st' && d.st && typeof d.st === 'object' && window.AndroidBridge && window.AndroidBridge.onBridgeEvent) {
+                      var nm = String(d.st.ten || d.st.name || '').trim();
+                      if (nm && nm.toLowerCase() !== 'võ lâm idle' && nm !== window.__pcCharName) {
+                        window.__pcCharName = nm;
+                        window.AndroidBridge.onBridgeEvent(JSON.stringify({ type: 'charName', accountId: $accQuote, data: nm }));
+                      }
+                      var ck = typeof d.st.knb === 'number' ? d.st.knb : null;
+                      var cg = typeof d.st.luong === 'number' ? d.st.luong : null;
+                      var nw = Date.now();
+                      if (((ck !== lastKnb || cg !== lastGold) && nw - lastStAt >= 400) || (nw - lastStAt >= 2000)) {
+                        lastStAt = nw; lastKnb = ck; lastGold = cg;
+                        window.AndroidBridge.onBridgeEvent(JSON.stringify({
+                          type: 'gameState',
+                          accountId: $accQuote,
+                          data: { ten: nm || window.__pcCharName || '', knb: ck, knbk: typeof d.st.knbk === 'number' ? d.st.knbk : null, luong: cg }
+                        }));
+                      }
+                    }
+                  } catch(eMsg) {}
+                });
+              }
             }catch(e){}})();
         """.trimIndent()
 
+        wv.addJavascriptInterface(InspectBridge(), "AndroidBridge")
         wv.webChromeClient = WebChromeClient()
         wv.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                autoInjected = false
+                autoStepAttempt = 0
                 view?.evaluateJavascript(injectStorageScript, null)
             }
 
@@ -225,8 +380,22 @@ class InspectActivity : Activity() {
         wv.loadUrl(gameUrl)
     }
 
+    private fun injectAutoPilotNow(wv: WebView) {
+        if (autoInjected || isFinishing || closedNotified) return
+        autoInjected = true
+        val visibleCfg = baseAutoConfig.copy(on = autoEnabled, treoMayToiManHinh = false)
+        val apScript = JsScripts.buildAutoPilotInjectScript(
+            context = this,
+            tabIndex = tabIndex,
+            autoConfig = visibleCfg,
+            touchMs = 0L,
+            immediate = true
+        )
+        wv.evaluateJavascript("(function(){ if(!window.__vlmAuto || !window.__vlmAuto.ver){ $apScript } })();", null)
+    }
+
     private fun scheduleAutoAdvance(wv: WebView, username: String, password: String, charName: String) {
-        if (autoStepAttempt >= 35 || isFinishing) return
+        if (autoStepAttempt >= 45 || isFinishing || closedNotified) return
         autoStepAttempt++
         mainHandler.postDelayed({
             if (isFinishing || closedNotified) return@postDelayed
@@ -234,7 +403,9 @@ class InspectActivity : Activity() {
             val wrapped = "(function(){ Promise.resolve($probe).then(function(r){ if(r&&r.phase==='IN_GAME') window.__pcInspectInGame=true; }); })();"
             wv.evaluateJavascript(wrapped, null)
             wv.evaluateJavascript("(function(){return window.__pcInspectInGame?'1':'0';})();") { v ->
-                if (!v.orEmpty().contains("1")) {
+                if (v.orEmpty().contains("1")) {
+                    injectAutoPilotNow(wv)
+                } else {
                     scheduleAutoAdvance(wv, username, password, charName)
                 }
             }
@@ -297,9 +468,11 @@ class InspectActivity : Activity() {
             cleanupInspectStorage()
             notifyClosed("")
         }
+        try { unregisterReceiver(pushCfgReceiver) } catch (_: Throwable) {}
         mainHandler.removeCallbacksAndMessages(null)
         webView?.let { wv ->
             try {
+                wv.removeJavascriptInterface("AndroidBridge")
                 wv.stopLoading()
                 wv.loadUrl("about:blank")
                 wv.clearCache(false)

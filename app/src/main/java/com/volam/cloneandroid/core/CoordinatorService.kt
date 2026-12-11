@@ -171,11 +171,17 @@ class CoordinatorService : Service() {
 
     private val inspectClosedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != InspectActivity.ACTION_INSPECT_CLOSED) return
-            val accId = intent.getStringExtra(InspectActivity.EXTRA_ACCOUNT_ID) ?: return
-            val localJson = intent.getStringExtra(InspectActivity.EXTRA_UPDATED_LOCAL_JSON)
-            val wasRunning = intent.getBooleanExtra(InspectActivity.EXTRA_WAS_RUNNING, false)
-            onInspectClosed(accId, localJson, wasRunning)
+            val action = intent?.action ?: return
+            if (action == InspectActivity.ACTION_INSPECT_CLOSED) {
+                val accId = intent.getStringExtra(InspectActivity.EXTRA_ACCOUNT_ID) ?: return
+                val localJson = intent.getStringExtra(InspectActivity.EXTRA_UPDATED_LOCAL_JSON)
+                val wasRunning = intent.getBooleanExtra(InspectActivity.EXTRA_WAS_RUNNING, false)
+                onInspectClosed(accId, localJson, wasRunning)
+            } else if (action == InspectActivity.ACTION_INSPECT_BRIDGE) {
+                val accId = intent.getStringExtra(InspectActivity.EXTRA_ACCOUNT_ID) ?: return
+                val payload = intent.getStringExtra(InspectActivity.EXTRA_BRIDGE_PAYLOAD) ?: return
+                handlePageBridge(accId, payload)
+            }
         }
     }
 
@@ -183,10 +189,14 @@ class CoordinatorService : Service() {
         super.onCreate()
         instance = this
 
+        val inspectFilter = IntentFilter().apply {
+            addAction(InspectActivity.ACTION_INSPECT_CLOSED)
+            addAction(InspectActivity.ACTION_INSPECT_BRIDGE)
+        }
         ContextCompat.registerReceiver(
             this,
             inspectClosedReceiver,
-            IntentFilter(InspectActivity.ACTION_INSPECT_CLOSED),
+            inspectFilter,
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
@@ -1082,10 +1092,12 @@ class CoordinatorService : Service() {
             putExtra(InspectActivity.EXTRA_COOKIES, cookies)
             putExtra(InspectActivity.EXTRA_LOCAL_JSON, localJson)
             putExtra(InspectActivity.EXTRA_SESSION_JSON, sessionJson)
+            putExtra(InspectActivity.EXTRA_AUTO_CONFIG_JSON, acc.autoConfig.toJson().toString())
+            putExtra(InspectActivity.EXTRA_TAB_INDEX, 0)
             putExtra(InspectActivity.EXTRA_WAS_RUNNING, wasRunning)
         }
         startActivity(intent)
-        logMsg(accountId, "Đã mở màn hình Xem trực tiếp & đồng bộ phiên vào game (tạm dừng chạy ngầm)")
+        logMsg(accountId, "Đã mở màn hình Xem trực tiếp — AutoPilot vẫn đang điều khiển & đồng bộ realtime")
     }
 
     fun onInspectClosed(accountId: String, updatedLocalJson: String?, wasRunning: Boolean) {
@@ -1274,6 +1286,16 @@ class CoordinatorService : Service() {
     fun pushAutoConfigToRunning(accountId: String, immediate: Boolean = true) {
         val acc = store.getAccount(accountId) ?: return
         val rt = workers[accountId] ?: return
+        if (rt.status == "PAUSED_VISIBLE") {
+            try {
+                sendBroadcast(Intent(InspectActivity.ACTION_INSPECT_PUSH_CFG).setPackage(packageName).apply {
+                    putExtra(InspectActivity.EXTRA_ACCOUNT_ID, accountId)
+                    putExtra(InspectActivity.EXTRA_AUTO_CONFIG_JSON, acc.autoConfig.toJson().toString())
+                })
+                logMsg(accountId, "Đã cập nhật cấu hình Auto tức thì vào màn hình Xem")
+            } catch (_: Throwable) {}
+            return
+        }
         if (rt.status != "RUNNING" || rt.slotIndex !in 1..MAX_ACCOUNTS_PER_IP) return
         val messenger = slotConns[rt.slotIndex]?.serviceMessenger ?: return
         try {
