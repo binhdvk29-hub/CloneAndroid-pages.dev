@@ -417,6 +417,38 @@ class ConfigStore(private val dataDir: File) {
         true
     }
 
+    fun clearAccountTowerDone(accId: String, floorToday: Int? = null, absFloor: Int? = null): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized false
+        val acc = accounts[idx]
+        var cur = acc.dailyProgress
+        var changed = false
+        if (cur.towerDoneDate.isNotEmpty()) {
+            cur = cur.copy(towerDoneDate = "")
+            changed = true
+        }
+        if (acc.autoConfig.thapNeDon && cur.farmDoneDate.isNotEmpty()) {
+            cur = cur.copy(farmDoneDate = "")
+            changed = true
+        }
+        if (floorToday != null && floorToday >= 0) {
+            val nextFloor = floorToday.coerceAtMost(1000)
+            if (cur.towerFloorToday != nextFloor) {
+                cur = cur.copy(towerFloorToday = nextFloor)
+                changed = true
+            }
+        }
+        if (absFloor != null && absFloor > 0 && cur.towerAbsFloor != absFloor) {
+            cur = cur.copy(towerAbsFloor = absFloor)
+            changed = true
+        }
+        if (changed) {
+            accounts[idx] = acc.copy(dailyProgress = cur)
+            saveLocked()
+        }
+        changed
+    }
+
     fun markAccountUyThac(accId: String, ts: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
         val idx = accounts.indexOfFirst { it.id == accId }
         if (idx < 0) return@synchronized false

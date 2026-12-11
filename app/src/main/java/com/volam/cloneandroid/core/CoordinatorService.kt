@@ -557,6 +557,7 @@ class CoordinatorService : Service() {
         }
         rt.towerTrackDate = vnDate
 
+        val serverConfirmed = tel.optBoolean("towerServerConfirmed", false)
         val towerMax = if (tel.has("towerMax") && !tel.isNull("towerMax") && tel.optInt("towerMax", 0) > 0) {
             tel.optInt("towerMax", 1000)
         } else 1000
@@ -570,7 +571,25 @@ class CoordinatorService : Service() {
             rt.towerAbsFloor = rawAbs
         }
 
-        if (tel.optBoolean("towerDone", false) || (rawToday >= 0 && rawToday >= towerMax)) {
+        val acc = store.getAccount(accountId)
+        if (serverConfirmed && rawToday in 0 until towerMax) {
+            if (acc != null && (acc.dailyProgress.towerDoneDate == vnDate || acc.dailyProgress.towerFloorToday >= towerMax)) {
+                store.clearAccountTowerDone(
+                    accId = accountId,
+                    floorToday = rawToday,
+                    absFloor = if (rawAbs > 0) rawAbs else null
+                )
+                logMsg(accountId, "🔧 [${acc.username}] Đồng bộ lại bộ đếm Tháp từ server: $rawToday/$towerMax tầng (gỡ trạng thái xong ảo)!", "warn")
+            }
+        }
+
+        val isTrulyDone = if (serverConfirmed) {
+            rawToday >= towerMax
+        } else {
+            tel.optBoolean("towerDone", false) || (rawToday >= 0 && rawToday >= towerMax)
+        }
+
+        if (isTrulyDone) {
             rt.towerLatestFloor = towerMax
             store.updateAccountTowerMetrics(
                 accId = accountId,
@@ -584,6 +603,17 @@ class CoordinatorService : Service() {
 
         if (rawToday >= 0) {
             rt.towerLatestFloor = rawToday
+            if (!tel.optBoolean("inTower", false) && acc != null && acc.dailyProgress.towerFloorToday != rawToday &&
+                (rt.lastTowerMetricPersistAt == 0L || (now - rt.lastTowerMetricPersistAt) >= 30_000L)
+            ) {
+                rt.lastTowerMetricPersistAt = now
+                store.updateAccountTowerMetrics(
+                    accId = accountId,
+                    floorToday = rawToday,
+                    absFloor = if (rawAbs > 0) rawAbs else null,
+                    nowMs = now
+                )
+            }
         }
 
         if (!tel.optBoolean("inTower", false) || rawToday < 0) return
