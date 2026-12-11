@@ -1,6 +1,7 @@
 package com.volam.cloneandroid
 
 import com.volam.cloneandroid.core.BOSS_HK_SLOTS_MIN
+import com.volam.cloneandroid.core.TOWER_PROTECT_FLOOR
 import com.volam.cloneandroid.core.buildShiftPlan
 import com.volam.cloneandroid.core.canStartAccountOnIp
 import com.volam.cloneandroid.core.evaluateAccountFarmDone
@@ -8,8 +9,11 @@ import com.volam.cloneandroid.core.getBossHkWindow
 import com.volam.cloneandroid.core.normalizeSlotId
 import com.volam.cloneandroid.core.selectBossHkWavePlan
 import com.volam.cloneandroid.core.selectNextAccountsForDynamicQueue
+import com.volam.cloneandroid.core.selectTowerSpeedSwapPlan
+import com.volam.cloneandroid.data.AccountRecord
 import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.ConfigStore
+import com.volam.cloneandroid.data.DailyProgress
 import com.volam.cloneandroid.data.ProxyGroup
 import com.volam.cloneandroid.data.TransferConfig
 import com.volam.cloneandroid.data.WorkerRuntimeState
@@ -647,5 +651,85 @@ class ShiftSchedulerAndStoreTest {
         reloaded.reorderAccounts(orderedIds = listOf(curIds[2], curIds[0], curIds[1]))
         val afterReorder = ConfigStore(dir).apply { load() }
         assertEquals(listOf("u3", "u1", "u2"), afterReorder.listAccounts().map { it.username })
+    }
+
+    @Test
+    fun twoPhasePriority_defersTowerAndSwapsSlowClimbersForFast() {
+        val dir = tempFolder.newFolder("tower_speed")
+        val store = ConfigStore(dir)
+        store.load()
+        val vnDate = "2026-12-11"
+        val now = 1_765_440_000_000L
+
+        val emaAcc = store.upsertAccount(
+            JSONObject().put("username", "t_ema").put("password", "123")
+                .put("autoConfig", AutoConfig(thapNeDon = true).toJson())
+        )
+        store.updateAccountTowerMetrics(emaAcc.id, speedFpm = 10.0, speedDate = vnDate, floorToday = 300)
+        store.updateAccountTowerMetrics(emaAcc.id, speedFpm = 20.0, speedDate = vnDate, floorToday = 500)
+        assertEquals(16.0, store.getAccount(emaAcc.id)!!.dailyProgress.towerSpeedFpm, 0.01)
+        assertEquals(500, store.getAccount(emaAcc.id)!!.dailyProgress.towerFloorToday)
+        store.markAccountTowerDone(emaAcc.id, vnDate)
+        assertEquals(vnDate, store.getAccount(emaAcc.id)!!.dailyProgress.towerDoneDate)
+        assertEquals(vnDate, store.getAccount(emaAcc.id)!!.dailyProgress.farmDoneDate)
+        store.resetDailyProgress(emaAcc.id)
+        assertEquals("", store.getAccount(emaAcc.id)!!.dailyProgress.towerDoneDate)
+        assertEquals(16.0, store.getAccount(emaAcc.id)!!.dailyProgress.towerSpeedFpm, 0.01)
+
+        // Deferral check on afterTower
+        val dailyTowerAcc = AccountRecord(
+            id = "c_at",
+            username = "c_at",
+            password = "123",
+            autoConfig = AutoConfig.compactFarmPreset().copy(thap = true, afterDailyEnabled = true, afterDailyFarm = false),
+            dailyProgress = DailyProgress()
+        )
+        val rtDailyDone = WorkerRuntimeState(
+            accountId = "c_at",
+            status = "RUNNING",
+            autoInstalled = true,
+            startedAt = now - 180_000L,
+            telemetry = JSONObject()
+                .put("dtDone", true)
+                .put("pbDone", true)
+                .put("knbDone", 1000)
+                .put("knbRem", 0)
+                .put("dhbDone", 1)
+                .put("dhbInBag", 0)
+                .put("towerDone", false)
+        )
+        val deferRes = evaluateAccountFarmDone(dailyTowerAcc, rtDailyDone, store.getSettings(), vnDate, now, deferTower = true)
+        assertTrue(deferRes.done)
+        assertEquals("DAILY_COMPLETE_DEFER_TOWER", deferRes.reason)
+
+        val nonDeferRes = evaluateAccountFarmDone(dailyTowerAcc, rtDailyDone, store.getSettings(), vnDate, now, deferTower = false)
+        assertFalse(nonDeferRes.done)
+        assertEquals(listOf("Leo Tháp"), nonDeferRes.waitingFor)
+
+        // Phase 2 swap test
+        val groups = listOf(ProxyGroup(id = "direct", name = "IP Gốc", maxOnline = 8))
+        val settings = store.getSettings().copy(maxAccountsPerIp = 8, maxConcurrentTabs = 3)
+        val slow1 = AccountRecord(id = "slow1", username = "slow1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 4.0, towerSpeedDate = vnDate))
+        val fast1 = AccountRecord(id = "fast1", username = "fast1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 12.5, towerSpeedDate = vnDate))
+        val keepSlow = AccountRecord(id = "keepSlow", username = "keepSlow", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, keepRunningAfterDaily = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 2.0, towerSpeedDate = vnDate))
+        val nearTop = AccountRecord(id = "nearTop", username = "nearTop", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 3.0, towerSpeedDate = vnDate))
+
+        val rts = mapOf(
+            "slow1" to WorkerRuntimeState(accountId = "slow1", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 4.0, towerLatestFloor = 250, towerMeasureStartAt = now - 240_000L),
+            "keepSlow" to WorkerRuntimeState(accountId = "keepSlow", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 2.0, towerLatestFloor = 150, towerMeasureStartAt = now - 240_000L),
+            "nearTop" to WorkerRuntimeState(accountId = "nearTop", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 3.0, towerLatestFloor = TOWER_PROTECT_FLOOR + 10, towerMeasureStartAt = now - 240_000L)
+        )
+        val swapRes = selectTowerSpeedSwapPlan(
+            accounts = listOf(slow1, fast1, keepSlow, nearTop),
+            runningAccounts = listOf(slow1, keepSlow, nearTop),
+            runtimesById = rts,
+            proxyGroups = groups,
+            settings = settings,
+            vnDate = vnDate,
+            nowMs = now
+        )
+        assertEquals(1, swapRes.swaps.size)
+        assertEquals("slow1", swapRes.swaps[0].stopAccount.id)
+        assertEquals("fast1", swapRes.swaps[0].startAccount.id)
     }
 }

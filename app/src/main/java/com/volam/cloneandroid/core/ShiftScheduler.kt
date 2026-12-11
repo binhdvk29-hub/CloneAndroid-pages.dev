@@ -12,6 +12,22 @@ import java.util.TimeZone
 
 val BOSS_HK_SLOTS_MIN = intArrayOf(12 * 60, 15 * 60 + 30, 19 * 60 + 30, 22 * 60)
 const val BOSS_HK_DURATION_MIN = 30
+const val TOWER_SAMPLE_MS = 3 * 60_000L
+const val TOWER_MIN_SPEED_GAIN_RATIO = 1.15
+const val TOWER_MIN_SPEED_GAIN_ABS = 0.5
+const val TOWER_PROTECT_FLOOR = 900
+const val TOWER_SLOW_COOLDOWN_MS = 10 * 60_000L
+
+fun accountWantsTower(account: AccountRecord?): Boolean {
+    val ac = account?.autoConfig ?: return false
+    return ac.thapNeDon || (ac.afterDailyEnabled && ac.thap && !ac.afterDailyFarm)
+}
+
+fun accountNeedsPhase1Daily(account: AccountRecord?, vnDate: String): Boolean {
+    if (account == null || !account.enabled) return false
+    if (account.autoConfig.thapNeDon) return false
+    return account.dailyProgress.farmDoneDate != vnDate
+}
 
 data class VnClock(
     val vnDate: String,
@@ -77,7 +93,20 @@ data class QueuedStartItem(
 
 data class DynamicQueuePlan(
     val toStart: List<QueuedStartItem>,
-    val remainingTodayCount: Int
+    val remainingTodayCount: Int,
+    val inTowerPhase: Boolean = false
+)
+
+data class TowerSwapItem(
+    val stopAccount: AccountRecord,
+    val startAccount: AccountRecord,
+    val stopFpm: Double,
+    val startFpm: Double,
+    val isProbe: Boolean
+)
+
+data class TowerSwapPlan(
+    val swaps: List<TowerSwapItem>
 )
 
 data class BossWavePlan(
@@ -286,10 +315,35 @@ fun evaluateAccountFarmDone(
     runtime: WorkerRuntimeState?,
     settings: AppSettings,
     vnDate: String,
-    nowMs: Long = System.currentTimeMillis()
+    nowMs: Long = System.currentTimeMillis(),
+    deferTower: Boolean = false
 ): FarmDoneEval {
+    val wantsTower = accountWantsTower(account)
+    val onlyTower = account.autoConfig.thapNeDon
+    val afterTower = !onlyTower && account.autoConfig.afterDailyEnabled && account.autoConfig.thap && !account.autoConfig.afterDailyFarm
+    val towerDonePersisted = account.dailyProgress.towerDoneDate == vnDate
+
     if (account.dailyProgress.farmDoneDate.isNotEmpty() && account.dailyProgress.farmDoneDate == vnDate) {
-        return FarmDoneEval(done = true, reason = "ALREADY_DONE", waitingFor = emptyList())
+        if (!wantsTower || towerDonePersisted || deferTower) {
+            return FarmDoneEval(done = true, reason = "ALREADY_DONE", waitingFor = emptyList())
+        }
+        if (runtime == null || runtime.status != "RUNNING" || !runtime.autoInstalled) {
+            return FarmDoneEval(done = false, reason = "NOT_READY")
+        }
+        val startedAtTower = runtime.startedAt ?: return FarmDoneEval(done = false, reason = "SETTLING")
+        val maxMsTower = settings.maxMinutesPerAccount.coerceAtLeast(15) * 60_000L
+        if ((nowMs - startedAtTower) >= maxMsTower) {
+            return FarmDoneEval(done = true, reason = "TIMEOUT", waitingFor = emptyList())
+        }
+        val telTower = runtime.telemetry
+        if ((nowMs - startedAtTower) < 60_000L || !telTower.has("dtDone")) {
+            return FarmDoneEval(done = false, reason = "SETTLING")
+        }
+        return if (telTower.optBoolean("towerDone", false)) {
+            FarmDoneEval(done = true, reason = "TOWER_COMPLETE", waitingFor = emptyList())
+        } else {
+            FarmDoneEval(done = false, reason = "TOWER_CLIMBING", waitingFor = listOf("Leo Tháp"))
+        }
     }
     if (runtime == null || runtime.status != "RUNNING" || !runtime.autoInstalled) {
         return FarmDoneEval(done = false, reason = "NOT_READY")
@@ -306,9 +360,11 @@ fun evaluateAccountFarmDone(
         return FarmDoneEval(done = false, reason = "SETTLING")
     }
 
+    if (deferTower && onlyTower) {
+        return FarmDoneEval(done = true, reason = "DEFER_ONLY_TOWER", waitingFor = emptyList())
+    }
+
     val ac = account.autoConfig
-    val onlyTower = ac.thapNeDon
-    val afterTower = !onlyTower && ac.afterDailyEnabled && ac.thap && !ac.afterDailyFarm
     val needsTower = onlyTower || afterTower
 
     val levelVal = if (tel.has("level") && !tel.isNull("level")) tel.optInt("level", 0) else 0
@@ -342,7 +398,8 @@ fun evaluateAccountFarmDone(
         tel.optBoolean("dhbUnavailable", false) ||
         tel.optString("daiHongBao", "").startsWith("1/")
     val dhbOpenedOk = onlyTower || !ac.dungDaiHongBao || tel.optInt("dhbInBag", 0) == 0
-    val towerOk = !needsTower || tel.optBoolean("towerDone", false)
+    val effectiveNeedTower = needsTower && !deferTower
+    val towerOk = !effectiveNeedTower || towerDonePersisted || tel.optBoolean("towerDone", false)
 
     val waitingFor = mutableListOf<String>()
     if (!dtOk) waitingFor.add("DT")
@@ -353,7 +410,12 @@ fun evaluateAccountFarmDone(
     if (!towerOk) waitingFor.add("Leo Tháp")
 
     return if (waitingFor.isEmpty()) {
-        FarmDoneEval(done = true, reason = "COMPLETE", waitingFor = emptyList())
+        val completeReason = when {
+            deferTower && afterTower -> "DAILY_COMPLETE_DEFER_TOWER"
+            needsTower -> "TOWER_COMPLETE"
+            else -> "COMPLETE"
+        }
+        FarmDoneEval(done = true, reason = completeReason, waitingFor = emptyList())
     } else {
         FarmDoneEval(done = false, reason = "IN_PROGRESS", waitingFor = waitingFor)
     }
@@ -366,7 +428,9 @@ fun selectNextAccountsForDynamicQueue(
     proxyGroups: List<ProxyGroup>,
     settings: AppSettings,
     vnDate: String,
-    pendingMainMailSweep: Boolean = false
+    pendingMainMailSweep: Boolean = false,
+    towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
+    nowMs: Long = System.currentTimeMillis()
 ): DynamicQueuePlan {
     val globalMaxPerIp = settings.maxAccountsPerIp.coerceIn(1, MAX_ACCOUNTS_PER_IP)
     val globalCap = if (settings.maxConcurrentTabs > 0) settings.maxConcurrentTabs else Int.MAX_VALUE
@@ -382,7 +446,8 @@ fun selectNextAccountsForDynamicQueue(
         onlineByGroup[pid] = (onlineByGroup[pid] ?: 0) + 1
     }
 
-    val remainingTodayCount = accounts.count { it.enabled && it.dailyProgress.farmDoneDate != vnDate }
+    val remainingTodayCount = accounts.count { accountNeedsPhase1Daily(it, vnDate) }
+    val inTowerPhase = remainingTodayCount == 0
     val eligibleIdle = accounts.filter { it.enabled && !activeIds.contains(it.id) }
     val seen = HashSet<String>()
     val ordered = mutableListOf<QueuedStartItem>()
@@ -394,7 +459,7 @@ fun selectNextAccountsForDynamicQueue(
             ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
         }
     }
-    // 2. Option 1: Keep-running accounts reopen FIRST (after Boss HK or when slot frees)
+    // 2. Option 1: Keep-running accounts reopen FIRST
     for (acc in eligibleIdle) {
         if (seen.contains(acc.id)) continue
         if (acc.keepRunningAfterDaily) {
@@ -402,10 +467,10 @@ fun selectNextAccountsForDynamicQueue(
             ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
         }
     }
-    // 3. Any enabled account not yet farmDone today
+    // 3. Phase 1: Any enabled account not yet farmDone today (excluding Only-Tower)
     for (acc in eligibleIdle) {
         if (seen.contains(acc.id)) continue
-        if (acc.dailyProgress.farmDoneDate != vnDate) {
+        if (accountNeedsPhase1Daily(acc, vnDate)) {
             seen.add(acc.id)
             ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
         }
@@ -418,6 +483,33 @@ fun selectNextAccountsForDynamicQueue(
                 seen.add(acc.id)
                 ordered.add(QueuedStartItem(acc, mailSweepOnly = true))
             }
+        }
+    }
+    // 5. Phase 2: Once ALL daily tasks are complete, launch Tower climbers fastest-first
+    if (inTowerPhase) {
+        fun towerRankScore(acc: AccountRecord): Double {
+            val fpm = acc.dailyProgress.towerSpeedFpm
+            val measuredDate = acc.dailyProgress.towerSpeedDate
+            return when {
+                fpm > 0.0 -> fpm
+                measuredDate.isEmpty() -> Double.POSITIVE_INFINITY
+                else -> 0.0
+            }
+        }
+        val towerCandidates = eligibleIdle.withIndex()
+            .filter { (_, acc) -> !seen.contains(acc.id) && accountWantsTower(acc) && acc.dailyProgress.towerDoneDate != vnDate }
+            .sortedWith { a, b ->
+                val coolA = if ((towerSlowCooldownUntil[a.value.id] ?: 0L) > nowMs) 1 else 0
+                val coolB = if ((towerSlowCooldownUntil[b.value.id] ?: 0L) > nowMs) 1 else 0
+                if (coolA != coolB) return@sortedWith coolA - coolB
+                val sA = towerRankScore(a.value)
+                val sB = towerRankScore(b.value)
+                if (sA != sB) return@sortedWith sB.compareTo(sA)
+                a.index - b.index
+            }
+        for (item in towerCandidates) {
+            seen.add(item.value.id)
+            ordered.add(QueuedStartItem(item.value, mailSweepOnly = false))
         }
     }
 
@@ -433,7 +525,112 @@ fun selectNextAccountsForDynamicQueue(
         onlineByGroup[pid] = cur + 1
     }
 
-    return DynamicQueuePlan(toStart = toStart, remainingTodayCount = remainingTodayCount)
+    return DynamicQueuePlan(toStart = toStart, remainingTodayCount = remainingTodayCount, inTowerPhase = inTowerPhase)
+}
+
+fun selectTowerSpeedSwapPlan(
+    accounts: List<AccountRecord>,
+    runningAccounts: List<AccountRecord>,
+    runtimesById: Map<String, WorkerRuntimeState>,
+    pausedIds: Set<String> = emptySet(),
+    proxyGroups: List<ProxyGroup>,
+    settings: AppSettings,
+    vnDate: String,
+    towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
+    nowMs: Long = System.currentTimeMillis()
+): TowerSwapPlan {
+    if (accounts.any { accountNeedsPhase1Daily(it, vnDate) }) {
+        return TowerSwapPlan(emptyList())
+    }
+
+    val globalMaxPerIp = settings.maxAccountsPerIp.coerceIn(1, MAX_ACCOUNTS_PER_IP)
+    val groupsById = proxyGroups.associateBy { it.id }
+    val runningIds = runningAccounts.map { it.id }.toSet()
+    val activeIds = runningIds + pausedIds
+
+    val onlineByGroup = mutableMapOf<String, Int>()
+    for (acc in accounts) {
+        if (!activeIds.contains(acc.id)) continue
+        val pid = if (groupsById.containsKey(acc.proxyGroupId)) acc.proxyGroupId else "direct"
+        onlineByGroup[pid] = (onlineByGroup[pid] ?: 0) + 1
+    }
+
+    data class ChalCandidate(val acc: AccountRecord, val idx: Int, val fpm: Double, val isUnmeasured: Boolean)
+    val waitingChallengers = accounts.withIndex()
+        .filter { (_, acc) ->
+            acc.enabled &&
+                !activeIds.contains(acc.id) &&
+                accountWantsTower(acc) &&
+                acc.dailyProgress.towerDoneDate != vnDate &&
+                (towerSlowCooldownUntil[acc.id] ?: 0L) <= nowMs
+        }
+        .map { (idx, acc) ->
+            val fpm = acc.dailyProgress.towerSpeedFpm
+            val isUnmeasured = fpm <= 0.0 && acc.dailyProgress.towerSpeedDate.isEmpty()
+            ChalCandidate(acc, idx, fpm, isUnmeasured)
+        }
+        .filter { it.fpm > 0.0 || it.isUnmeasured }
+        .sortedWith { a, b ->
+            if (a.isUnmeasured != b.isUnmeasured) return@sortedWith if (a.isUnmeasured) -1 else 1
+            if (a.fpm != b.fpm) return@sortedWith b.fpm.compareTo(a.fpm)
+            a.idx - b.idx
+        }
+
+    if (waitingChallengers.isEmpty()) return TowerSwapPlan(emptyList())
+
+    data class SlowRunner(val acc: AccountRecord, val rt: WorkerRuntimeState, val fpm: Double, val pid: String)
+    val slowRunning = mutableListOf<SlowRunner>()
+    for (acc in runningAccounts) {
+        if (pausedIds.contains(acc.id) || acc.keepRunningAfterDaily) continue
+        if (!accountWantsTower(acc) || acc.dailyProgress.towerDoneDate == vnDate) continue
+        val rt = runtimesById[acc.id] ?: continue
+        if (rt.status != "RUNNING" || rt.finishingOut) continue
+        if (!rt.towerSampleReady || rt.towerLiveFpm < 0.0) continue
+        if (rt.towerLatestFloor >= TOWER_PROTECT_FLOOR) continue
+        val pid = if (groupsById.containsKey(acc.proxyGroupId)) acc.proxyGroupId else "direct"
+        slowRunning.add(SlowRunner(acc, rt, rt.towerLiveFpm, pid))
+    }
+
+    if (slowRunning.isEmpty()) return TowerSwapPlan(emptyList())
+    slowRunning.sortBy { it.fpm }
+
+    val swaps = mutableListOf<TowerSwapItem>()
+    val usedSlowIds = HashSet<String>()
+    var probeUsed = false
+
+    for (chal in waitingChallengers) {
+        val chalPid = if (groupsById.containsKey(chal.acc.proxyGroupId)) chal.acc.proxyGroupId else "direct"
+        val chalCap = (groupsById[chalPid]?.maxOnline ?: globalMaxPerIp).coerceAtMost(globalMaxPerIp).coerceIn(1, MAX_ACCOUNTS_PER_IP)
+        val chalGroupHasSpace = (onlineByGroup[chalPid] ?: 0) < chalCap
+
+        val matchSlow = slowRunning.firstOrNull { s ->
+            if (usedSlowIds.contains(s.acc.id)) return@firstOrNull false
+            if (s.pid != chalPid && !chalGroupHasSpace) return@firstOrNull false
+            if (chal.isUnmeasured) {
+                if (probeUsed) return@firstOrNull false
+                val elapsedMs = if (s.rt.towerMeasureStartAt > 0L) (nowMs - s.rt.towerMeasureStartAt) else 0L
+                elapsedMs >= 5 * 60_000L || s.fpm < 2.0
+            } else {
+                chal.fpm >= s.fpm * TOWER_MIN_SPEED_GAIN_RATIO && (chal.fpm - s.fpm) >= TOWER_MIN_SPEED_GAIN_ABS
+            }
+        } ?: continue
+
+        usedSlowIds.add(matchSlow.acc.id)
+        if (chal.isUnmeasured) probeUsed = true
+        onlineByGroup[matchSlow.pid] = ((onlineByGroup[matchSlow.pid] ?: 1) - 1).coerceAtLeast(0)
+        onlineByGroup[chalPid] = (onlineByGroup[chalPid] ?: 0) + 1
+        swaps.add(
+            TowerSwapItem(
+                stopAccount = matchSlow.acc,
+                startAccount = chal.acc,
+                stopFpm = matchSlow.fpm,
+                startFpm = chal.fpm,
+                isProbe = chal.isUnmeasured
+            )
+        )
+    }
+
+    return TowerSwapPlan(swaps)
 }
 
 fun selectBossHkWavePlan(

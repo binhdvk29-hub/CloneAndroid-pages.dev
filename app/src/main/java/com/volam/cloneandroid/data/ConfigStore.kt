@@ -396,6 +396,68 @@ class ConfigStore(private val dataDir: File) {
         true
     }
 
+    fun markAccountTowerDone(accId: String, vnDate: String): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized false
+        val acc = accounts[idx]
+        var cur = acc.dailyProgress
+        var changed = false
+        if (cur.towerDoneDate != vnDate) {
+            cur = cur.copy(towerDoneDate = vnDate)
+            changed = true
+        }
+        if (acc.autoConfig.thapNeDon && cur.farmDoneDate != vnDate) {
+            cur = cur.copy(farmDoneDate = vnDate)
+            changed = true
+        }
+        if (changed) {
+            accounts[idx] = acc.copy(dailyProgress = cur)
+            saveLocked()
+        }
+        true
+    }
+
+    fun updateAccountTowerMetrics(
+        accId: String,
+        speedFpm: Double? = null,
+        speedDate: String = "",
+        floorToday: Int? = null
+    ): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized false
+        val acc = accounts[idx]
+        var cur = acc.dailyProgress
+        var changed = false
+        if (speedFpm != null && speedFpm.isFinite() && speedFpm >= 0.0) {
+            val prev = cur.towerSpeedFpm.coerceAtLeast(0.0)
+            val smoothed = if (prev > 0.0) {
+                kotlin.math.round((0.6 * speedFpm + 0.4 * prev) * 100.0) / 100.0
+            } else {
+                kotlin.math.round(speedFpm * 100.0) / 100.0
+            }
+            if (cur.towerSpeedFpm != smoothed) {
+                cur = cur.copy(towerSpeedFpm = smoothed)
+                changed = true
+            }
+            if (speedDate.isNotEmpty() && cur.towerSpeedDate != speedDate) {
+                cur = cur.copy(towerSpeedDate = speedDate)
+                changed = true
+            }
+        }
+        if (floorToday != null && floorToday >= 0) {
+            val nextFloor = maxOf(cur.towerFloorToday, floorToday)
+            if (nextFloor != cur.towerFloorToday) {
+                cur = cur.copy(towerFloorToday = nextFloor)
+                changed = true
+            }
+        }
+        if (changed) {
+            accounts[idx] = acc.copy(dailyProgress = cur)
+            saveLocked()
+        }
+        changed
+    }
+
     fun markAccountBossSlotDone(accId: String, slotId: String, vnDate: String): Boolean = synchronized(lock) {
         val idx = accounts.indexOfFirst { it.id == accId }
         if (idx < 0 || slotId.isBlank()) return@synchronized false
@@ -420,7 +482,8 @@ class ConfigStore(private val dataDir: File) {
         var count = 0
         for (i in accounts.indices) {
             if (accId != null && accounts[i].id != accId) continue
-            accounts[i] = accounts[i].copy(dailyProgress = DailyProgress())
+            val keepFpm = accounts[i].dailyProgress.towerSpeedFpm.coerceAtLeast(0.0)
+            accounts[i] = accounts[i].copy(dailyProgress = DailyProgress(towerSpeedFpm = keepFpm))
             count++
         }
         if (count > 0) saveLocked()

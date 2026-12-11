@@ -284,12 +284,20 @@ data class AccountStats(
 
 data class DailyProgress(
     val farmDoneDate: String = "",
+    val towerDoneDate: String = "",
+    val towerSpeedFpm: Double = 0.0,
+    val towerSpeedDate: String = "",
+    val towerFloorToday: Int = 0,
     val bossHkSlotsDone: List<String> = emptyList(),
     val bossHkKillsDate: String = "",
     val bossHkKillsToday: Int = 0
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("farmDoneDate", farmDoneDate)
+        put("towerDoneDate", towerDoneDate)
+        put("towerSpeedFpm", towerSpeedFpm)
+        put("towerSpeedDate", towerSpeedDate)
+        put("towerFloorToday", towerFloorToday)
         put("bossHkSlotsDone", JSONArray(bossHkSlotsDone))
         put("bossHkKillsDate", bossHkKillsDate)
         put("bossHkKillsToday", bossHkKillsToday)
@@ -302,8 +310,13 @@ data class DailyProgress(
             val slots = if (arr != null) {
                 (0 until arr.length()).mapNotNull { i -> arr.optString(i).trim().takeIf { it.isNotEmpty() } }
             } else emptyList()
+            val rawFpm = obj.optDouble("towerSpeedFpm", 0.0)
             return DailyProgress(
                 farmDoneDate = obj.optString("farmDoneDate", ""),
+                towerDoneDate = obj.optString("towerDoneDate", ""),
+                towerSpeedFpm = if (rawFpm.isFinite() && rawFpm > 0.0) rawFpm else 0.0,
+                towerSpeedDate = obj.optString("towerSpeedDate", ""),
+                towerFloorToday = obj.optInt("towerFloorToday", 0).coerceAtLeast(0),
                 bossHkSlotsDone = slots,
                 bossHkKillsDate = obj.optString("bossHkKillsDate", ""),
                 bossHkKillsToday = obj.optInt("bossHkKillsToday", 0).coerceAtLeast(0)
@@ -540,7 +553,13 @@ data class WorkerRuntimeState(
     var bossSlotStartedAt: Long = 0L,
     var bossSlotTrackedId: String = "",
     var bossSlotTimedId: String = "",
-    var dhbDoneSeenAt: Long = 0L
+    var dhbDoneSeenAt: Long = 0L,
+    var towerMeasureStartAt: Long = 0L,
+    var towerMeasureStartFloor: Int = -1,
+    var towerLatestFloor: Int = -1,
+    var towerLiveFpm: Double = -1.0,
+    var towerSampleReady: Boolean = false,
+    var lastTowerMetricPersistAt: Long = 0L
 )
 
 data class LogEntry(
