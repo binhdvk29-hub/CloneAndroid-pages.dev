@@ -479,45 +479,81 @@ fun evaluateAccountFarmDone(
     val lowLevel = levelVal in 1 until 20
 
     val dtOk = onlyTower || !ac.dt || lowLevel || tel.optBoolean("dtDone", false) || tel.optString("daTauQuest", "").contains("(Xong)")
-    val pbOk = onlyTower || !ac.pb || tel.optBoolean("pbDone", false)
+    val pbServerConfirmed = tel.optBoolean("pbServerConfirmed", false)
+    val pbRem = tel.optInt("pbRem", 0)
+    val pbOk = onlyTower || !ac.pb || lowLevel || (
+        if (pbServerConfirmed) (tel.optBoolean("pbDone", false) && pbRem <= 0)
+        else tel.optBoolean("pbDone", false)
+    )
 
     val knbCap = ac.knbMua.coerceIn(0, 1000)
+    val knbServerConfirmed = tel.optBoolean("knbServerConfirmed", false)
     val knbRemNull = !tel.has("knbRem") || tel.isNull("knbRem")
     val knbRemZero = !knbRemNull && tel.optInt("knbRem", 1) == 0
     val hasAffordableField = tel.has("knbAffordable") && !tel.isNull("knbAffordable")
-    val settledForAffordable = tel.optBoolean("knbSynced", false) || (nowMs - startedAt) >= 120_000L
+    val settledForAffordable = knbServerConfirmed || tel.optBoolean("knbSynced", false) || (nowMs - startedAt) >= 120_000L
     val cantAffordSynced = if (hasAffordableField) {
         tel.optInt("knbAffordable", 0) <= 0 && settledForAffordable
     } else {
-        tel.has("goldNow") && !tel.isNull("goldNow") && tel.optLong("goldNow", Long.MAX_VALUE) < 10_000L
+        settledForAffordable && tel.has("goldNow") && !tel.isNull("goldNow") && tel.optLong("goldNow", Long.MAX_VALUE) < 10_000L
     }
-    val knbOk = onlyTower ||
-        knbCap == 0 ||
-        lowLevel ||
-        tel.optBoolean("knbFlagDone", false) ||
-        tel.optInt("knbDone", 0) >= knbCap ||
-        knbRemZero ||
-        cantAffordSynced
+    val knbOk = if (knbServerConfirmed) {
+        onlyTower ||
+            knbCap == 0 ||
+            lowLevel ||
+            tel.optInt("knbDone", 0) >= knbCap ||
+            knbRemZero ||
+            (hasAffordableField && tel.optInt("knbAffordable", 0) <= 0)
+    } else {
+        onlyTower ||
+            knbCap == 0 ||
+            lowLevel ||
+            tel.optBoolean("knbFlagDone", false) ||
+            tel.optInt("knbDone", 0) >= knbCap ||
+            knbRemZero ||
+            cantAffordSynced
+    }
 
     val needsDhb = !onlyTower && ac.doiNguyenLieu.any { normNoAccent(it).contains("dai hong bao") }
-    val dhbExchangedOk = !needsDhb ||
-        tel.optInt("dhbDone", 0) >= 1 ||
-        tel.optBoolean("evAllDone", false) ||
-        tel.optBoolean("dhbUnavailable", false) ||
-        tel.optString("daiHongBao", "").startsWith("1/")
-    val dhbOpenedOk = onlyTower || !ac.dungDaiHongBao || tel.optInt("dhbInBag", 0) == 0
+    val evServerConfirmed = tel.optBoolean("evServerConfirmed", false)
+    val dhbExchangedOk = if (evServerConfirmed) {
+        !needsDhb ||
+            !tel.optBoolean("evActive", true) ||
+            tel.optInt("dhbDone", 0) >= 1 ||
+            tel.optBoolean("evAllDone", false) ||
+            tel.optString("daiHongBao", "").startsWith("1/")
+    } else {
+        !needsDhb ||
+            tel.optInt("dhbDone", 0) >= 1 ||
+            tel.optBoolean("evAllDone", false) ||
+            tel.optBoolean("dhbUnavailable", false) ||
+            tel.optString("daiHongBao", "").startsWith("1/")
+    }
+    val dhbInBag = tel.optInt("dhbInBag", 0)
+    val dhbOpenedOk = onlyTower || !ac.dungDaiHongBao || dhbInBag == 0
     val ldOk = onlyTower || !ac.lienDau || lowLevel || tel.optBoolean("lienDauDone", false)
-    val phase1Done = dtOk && pbOk && knbOk && dhbExchangedOk && dhbOpenedOk && ldOk
+    val tbkOk = onlyTower || !ac.tbk || lowLevel || tel.optBoolean("tbkDone", false)
+    val stOk = onlyTower || !ac.st || lowLevel || tel.optBoolean("stDone", false)
+    val quaOk = onlyTower || !ac.qua || (!tel.has("quaDone") || tel.optBoolean("quaDone", true))
+    val khanOk = onlyTower || !ac.khan || lowLevel || (!tel.has("khanDone") || tel.optBoolean("khanDone", true))
+
+    val phase1Done = dtOk && pbOk && knbOk && dhbExchangedOk && dhbOpenedOk && ldOk && tbkOk && stOk && quaOk && khanOk
     val effectiveNeedTower = needsTower && !deferTower
     val towerOk = !effectiveNeedTower || towerDonePersisted || tel.optBoolean("towerDone", false)
 
+    val tbkRemMin = tel.optInt("tbkRemMin", 0)
+    val stLb = tel.optInt("stLb", 0)
     val waitingFor = mutableListOf<String>()
     if (!dtOk) waitingFor.add("DT")
-    if (!pbOk) waitingFor.add("PB")
+    if (!pbOk) waitingFor.add(if (pbRem > 0) "PB (còn $pbRem)" else "PB")
     if (!knbOk) waitingFor.add("KNB")
     if (!dhbExchangedOk) waitingFor.add("ĐHB")
-    if (!dhbOpenedOk) waitingFor.add("Mở ĐHB")
+    if (!dhbOpenedOk) waitingFor.add(if (dhbInBag > 0) "Mở ĐHB ($dhbInBag)" else "Mở ĐHB")
     if (!ldOk) waitingFor.add("Liên Đấu")
+    if (!tbkOk) waitingFor.add(if (tbkRemMin > 0) "TBK (${tbkRemMin}p)" else "TBK")
+    if (!stOk) waitingFor.add(if (stLb > 0) "Sát Thủ ($stLb LB)" else "Sát Thủ")
+    if (!quaOk) waitingFor.add("Quà")
+    if (!khanOk) waitingFor.add("Khấn")
     if (!towerOk) waitingFor.add("Leo Tháp")
 
     return if (waitingFor.isEmpty()) {
@@ -531,6 +567,50 @@ fun evaluateAccountFarmDone(
         val reason = if (phase1Done && afterTower && !towerOk && !deferTower) "TOWER_CLIMBING" else "IN_PROGRESS"
         FarmDoneEval(done = false, phase1Done = phase1Done, reason = reason, waitingFor = waitingFor)
     }
+}
+
+fun hasIncompleteServerConfirmedDaily(account: AccountRecord, tel: JSONObject): List<String> {
+    if (!tel.has("dtDone")) return emptyList()
+    val ac = account.autoConfig
+    if (ac.thapNeDon) return emptyList()
+    val levelVal = if (tel.has("level") && !tel.isNull("level")) tel.optInt("level", 0) else 0
+    val lowLevel = levelVal in 1 until 20
+    val reasons = mutableListOf<String>()
+
+    if (ac.dt && !lowLevel && !tel.optBoolean("dtDone", true) && !tel.optString("daTauQuest", "").contains("(Xong)")) {
+        reasons.add("DT (${tel.optString("daTauQuest", "")})")
+    }
+    val pbRem = tel.optInt("pbRem", 0)
+    if (ac.pb && !lowLevel && tel.optBoolean("pbServerConfirmed", false) && (!tel.optBoolean("pbDone", false) || pbRem > 0)) {
+        reasons.add(if (pbRem > 0) "PB (còn $pbRem)" else "PB")
+    }
+    val knbCap = ac.knbMua.coerceIn(0, 1000)
+    val knbDone = tel.optInt("knbDone", 0)
+    val knbRem = if (tel.has("knbRem") && !tel.isNull("knbRem")) tel.optInt("knbRem", 1) else 1
+    val knbAffOk = !tel.has("knbAffordable") || tel.isNull("knbAffordable") || tel.optInt("knbAffordable", 1) > 0
+    if (knbCap > 0 && !lowLevel && tel.optBoolean("knbServerConfirmed", false) && knbDone < knbCap && knbRem > 0 && knbAffOk) {
+        reasons.add("KNB ($knbDone/$knbCap)")
+    }
+    val needsDhb = ac.doiNguyenLieu.any { normNoAccent(it).contains("dai hong bao") }
+    if (needsDhb && tel.optBoolean("evServerConfirmed", false) && tel.optBoolean("evActive", false) &&
+        tel.optInt("dhbDone", 0) < 1 && !tel.optBoolean("evAllDone", false)) {
+        reasons.add("ĐHB (0/1)")
+    }
+    val dhbInBag = tel.optInt("dhbInBag", 0)
+    if (ac.dungDaiHongBao && tel.optBoolean("dhbBagServerConfirmed", false) && dhbInBag > 0) {
+        reasons.add("Mở ĐHB ($dhbInBag)")
+    }
+    if (ac.tbk && !lowLevel && tel.optBoolean("tbkServerConfirmed", false) && !tel.optBoolean("tbkDone", false)) {
+        val tbkRemMin = tel.optInt("tbkRemMin", 0)
+        reasons.add(if (tbkRemMin > 0) "TBK (${tbkRemMin}p)" else "TBK")
+    }
+    if (ac.st && !lowLevel && !tel.optBoolean("stDone", false) && tel.optInt("stLb", 0) > 0) {
+        reasons.add("Sát Thủ (${tel.optInt("stLb", 0)} LB)")
+    }
+    if (ac.lienDau && !lowLevel && !tel.optBoolean("lienDauDone", false) && tel.optInt("lienDauRem", 0) > 0) {
+        reasons.add("Liên Đấu (${tel.optInt("lienDauRem", 0)})")
+    }
+    return reasons
 }
 
 fun selectNextAccountsForDynamicQueue(

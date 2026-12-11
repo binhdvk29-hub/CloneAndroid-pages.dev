@@ -7,6 +7,7 @@ import com.volam.cloneandroid.core.buildShiftPlan
 import com.volam.cloneandroid.core.canStartAccountOnIp
 import com.volam.cloneandroid.core.computeTowerSpeedEvaluation
 import com.volam.cloneandroid.core.evaluateAccountFarmDone
+import com.volam.cloneandroid.core.hasIncompleteServerConfirmedDaily
 import com.volam.cloneandroid.core.getBossHkWindow
 import com.volam.cloneandroid.core.normalizeSlotId
 import com.volam.cloneandroid.core.selectBossHkWavePlan
@@ -226,7 +227,7 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(evalBusy.waitingFor.contains("PB"))
         assertTrue(evalBusy.waitingFor.contains("KNB"))
         assertTrue(evalBusy.waitingFor.contains("ĐHB"))
-        assertTrue(evalBusy.waitingFor.contains("Mở ĐHB"))
+        assertTrue(evalBusy.waitingFor.any { it.startsWith("Mở ĐHB") })
 
         // Complete when DT + PB done, KNB done/low gold, DHB done & DHB opened (dhbInBag == 0)
         val doneRt = WorkerRuntimeState(
@@ -780,5 +781,119 @@ class ShiftSchedulerAndStoreTest {
         // Verify login & logout Uy Thac scripts
         assertTrue(JsScripts.buildLoginAndProbeScript("u", "p", "").contains("#utBack"))
         assertTrue(JsScripts.buildCleanLogoutScript(enableUyThac = true).contains("uythac.start"))
+    }
+
+    @Test
+    fun serverTruthDailyGates_andFarmDoneSelfHealing_workNativelyOnAndroid() {
+        val storeDir = tempFolder.newFolder("srv-truth")
+        val store = ConfigStore(storeDir)
+        store.load()
+        val vnDate = "2026-12-11"
+        val now = vnTimeMs(10, 0, day = 11)
+
+        val acc = store.upsertAccount(
+            JSONObject()
+                .put("username", "android_srv_truth")
+                .put("password", "123")
+                .put("role", "CLONE")
+                .put(
+                    "autoConfig",
+                    AutoConfig.compactFarmPreset().copy(
+                        tbk = true,
+                        st = true,
+                        lienDau = true,
+                        qua = true,
+                        khan = true
+                    ).toJson()
+                )
+        )
+
+        val telInc = JSONObject()
+            .put("level", 150)
+            .put("dtDone", false)
+            .put("daTauQuest", "120/200")
+            .put("pbDone", false)
+            .put("pbRem", 4)
+            .put("pbServerConfirmed", true)
+            .put("knbDone", 200)
+            .put("knbRem", 800)
+            .put("knbAffordable", 500)
+            .put("knbServerConfirmed", true)
+            .put("dhbDone", 0)
+            .put("dhbInBag", 2)
+            .put("dhbBagServerConfirmed", true)
+            .put("evActive", true)
+            .put("evServerConfirmed", true)
+            .put("tbkDone", false)
+            .put("tbkRemMin", 25)
+            .put("tbkServerConfirmed", true)
+            .put("stDone", false)
+            .put("stLb", 3)
+            .put("lienDauDone", false)
+            .put("lienDauRem", 5)
+            .put("quaDone", false)
+            .put("khanDone", false)
+
+        val rtInc = WorkerRuntimeState(
+            accountId = acc.id,
+            status = "RUNNING",
+            autoInstalled = true,
+            startedAt = now - 180_000L,
+            telemetry = telInc
+        )
+        val resInc = evaluateAccountFarmDone(acc, rtInc, store.getSettings(), vnDate, now)
+        assertFalse(resInc.done)
+        assertFalse(resInc.phase1Done)
+        assertEquals(
+            listOf("DT", "PB (còn 4)", "KNB", "ĐHB", "Mở ĐHB (2)", "Liên Đấu", "TBK (25p)", "Sát Thủ (3 LB)", "Quà", "Khấn"),
+            resInc.waitingFor
+        )
+
+        store.markAccountFarmDone(acc.id, vnDate)
+        val incReasons = hasIncompleteServerConfirmedDaily(store.getAccount(acc.id)!!, telInc)
+        assertTrue(incReasons.contains("PB (còn 4)"))
+        assertTrue(incReasons.contains("Mở ĐHB (2)"))
+        assertTrue(incReasons.contains("TBK (25p)"))
+        assertTrue(store.clearAccountFarmDone(acc.id))
+        assertEquals("", store.getAccount(acc.id)!!.dailyProgress.farmDoneDate)
+
+        // Enabling tbk again clears farmDoneDate automatically
+        store.markAccountFarmDone(acc.id, vnDate)
+        store.upsertAccount(JSONObject().put("id", acc.id).put("username", acc.username).put("autoConfig", JSONObject().put("tbk", false)))
+        assertEquals(vnDate, store.getAccount(acc.id)!!.dailyProgress.farmDoneDate)
+        store.upsertAccount(JSONObject().put("id", acc.id).put("username", acc.username).put("autoConfig", JSONObject().put("tbk", true)))
+        assertEquals("", store.getAccount(acc.id)!!.dailyProgress.farmDoneDate)
+
+        val telDone = JSONObject()
+            .put("level", 150)
+            .put("dtDone", true)
+            .put("daTauQuest", "200/200 (Xong)")
+            .put("pbDone", true)
+            .put("pbRem", 0)
+            .put("pbServerConfirmed", true)
+            .put("knbDone", 1000)
+            .put("knbRem", 0)
+            .put("knbAffordable", 500)
+            .put("knbServerConfirmed", true)
+            .put("dhbDone", 0)
+            .put("dhbInBag", 0)
+            .put("dhbBagServerConfirmed", true)
+            .put("evActive", false)
+            .put("evServerConfirmed", true)
+            .put("tbkDone", true)
+            .put("tbkRemMin", 0)
+            .put("tbkServerConfirmed", true)
+            .put("stDone", true)
+            .put("stLb", 0)
+            .put("lienDauDone", true)
+            .put("lienDauRem", 0)
+            .put("quaDone", true)
+            .put("khanDone", true)
+        val rtDone = rtInc.copy(telemetry = telDone)
+        val resDone = evaluateAccountFarmDone(store.getAccount(acc.id)!!, rtDone, store.getSettings(), vnDate, now)
+        assertTrue(resDone.done)
+        assertTrue(resDone.phase1Done)
+        assertEquals("COMPLETE", resDone.reason)
+        assertTrue(resDone.waitingFor.isEmpty())
     }
 }

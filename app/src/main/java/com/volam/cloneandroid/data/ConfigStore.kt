@@ -132,6 +132,27 @@ class ConfigStore(private val dataDir: File) {
 
     fun getAccount(id: String): AccountRecord? = synchronized(lock) { accounts.find { it.id == id } }
 
+    private fun didEnableNewDailyActivity(prevAc: AutoConfig, nextAc: AutoConfig): Boolean {
+        if ((!prevAc.dt && nextAc.dt) ||
+            (!prevAc.pb && nextAc.pb) ||
+            (!prevAc.tbk && nextAc.tbk) ||
+            (!prevAc.st && nextAc.st) ||
+            (!prevAc.lienDau && nextAc.lienDau)
+        ) {
+            return true
+        }
+        if (nextAc.knbMua > prevAc.knbMua) return true
+        val fold = { s: String ->
+            java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD)
+                .replace(Regex("[\\u0300-\\u036f]"), "")
+                .replace('đ', 'd').replace('Đ', 'D')
+                .lowercase()
+        }
+        val hadDhb = prevAc.doiNguyenLieu.any { fold(it).contains("dai hong bao") }
+        val hasDhb = nextAc.doiNguyenLieu.any { fold(it).contains("dai hong bao") }
+        return !hadDhb && hasDhb
+    }
+
     fun upsertAccount(input: JSONObject): AccountRecord = synchronized(lock) {
         val reqId = input.optString("id", "").trim()
         val existingIdx = if (reqId.isNotEmpty()) accounts.indexOfFirst { it.id == reqId } else -1
@@ -144,10 +165,13 @@ class ConfigStore(private val dataDir: File) {
                 patched.put("password", existing.password)
             }
         }
-        val acc = AccountRecord.fromJson(patched, existing)
+        var acc = AccountRecord.fromJson(patched, existing)
         if (acc.username.isBlank()) throw IllegalArgumentException("Tên tài khoản không được để trống")
 
         if (existingIdx >= 0) {
+            if (existing != null && existing.dailyProgress.farmDoneDate.isNotEmpty() && didEnableNewDailyActivity(existing.autoConfig, acc.autoConfig)) {
+                acc = acc.copy(dailyProgress = acc.dailyProgress.copy(farmDoneDate = ""))
+            }
             accounts[existingIdx] = acc
         } else {
             if (accounts.any { it.username.equals(acc.username, ignoreCase = true) }) {
@@ -339,7 +363,10 @@ class ConfigStore(private val dataDir: File) {
             val nextTr = if (transferPatch != null && (!applyAll || acc.role == "CLONE")) {
                 acc.transferConfig.mergePatch(transferPatch)
             } else acc.transferConfig
-            accounts[i] = acc.copy(autoConfig = nextAuto, transferConfig = nextTr)
+            val nextDp = if (acc.dailyProgress.farmDoneDate.isNotEmpty() && didEnableNewDailyActivity(acc.autoConfig, nextAuto)) {
+                acc.dailyProgress.copy(farmDoneDate = "")
+            } else acc.dailyProgress
+            accounts[i] = acc.copy(autoConfig = nextAuto, transferConfig = nextTr, dailyProgress = nextDp)
             count++
         }
         if (count > 0) saveLocked()
@@ -392,6 +419,16 @@ class ConfigStore(private val dataDir: File) {
         val acc = accounts[idx]
         if (acc.dailyProgress.farmDoneDate == vnDate) return@synchronized true
         accounts[idx] = acc.copy(dailyProgress = acc.dailyProgress.copy(farmDoneDate = vnDate))
+        saveLocked()
+        true
+    }
+
+    fun clearAccountFarmDone(accId: String): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized false
+        val acc = accounts[idx]
+        if (acc.dailyProgress.farmDoneDate.isEmpty()) return@synchronized false
+        accounts[idx] = acc.copy(dailyProgress = acc.dailyProgress.copy(farmDoneDate = ""))
         saveLocked()
         true
     }

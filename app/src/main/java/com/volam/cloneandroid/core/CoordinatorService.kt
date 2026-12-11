@@ -528,6 +528,10 @@ class CoordinatorService : Service() {
                 rt.telemetry = d
                 val act = d.optString("actionStatus", "")
                 if (act.isNotEmpty()) rt.actionStatus = act
+                if (d.has("goldNow") && !d.isNull("goldNow")) {
+                    val gNow = d.optLong("goldNow", -1L)
+                    if (gNow >= 0L) rt.gold = kotlin.math.round(gNow / 10000.0).toLong()
+                }
                 if (d.optInt("dhbDone", 0) >= 1 && rt.dhbDoneSeenAt == 0L) {
                     rt.dhbDoneSeenAt = System.currentTimeMillis()
                 }
@@ -537,6 +541,15 @@ class CoordinatorService : Service() {
                     store.markAccountBossSlotDone(accountId, cleared, vnDate)
                     recordBossKillDuration(cleared, rt, vnDate)
                     triggerImmediateSchedulerStep()
+                }
+                val accTel = store.getAccount(accountId)
+                val vnDateTel = getVnClock().vnDate
+                if (accTel != null && accTel.dailyProgress.farmDoneDate == vnDateTel && !accTel.autoConfig.thapNeDon) {
+                    val incReasons = hasIncompleteServerConfirmedDaily(accTel, d)
+                    if (incReasons.isNotEmpty()) {
+                        store.clearAccountFarmDone(accountId)
+                        logMsg(accountId, "🔧 [${accTel.username}] Đồng bộ lại HĐ ngày từ server: còn [${incReasons.joinToString(", ")}] (gỡ Xong ngày ảo)!", "warn")
+                    }
                 }
                 updateTowerSpeedTracker(accountId, rt, d)
             }
