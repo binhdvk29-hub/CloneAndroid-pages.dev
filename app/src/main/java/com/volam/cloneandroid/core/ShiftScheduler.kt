@@ -306,11 +306,15 @@ fun evaluateAccountFarmDone(
     }
 
     val ac = account.autoConfig
+    val onlyTower = ac.thapNeDon
+    val afterTower = !onlyTower && ac.afterDailyEnabled && ac.thap && !ac.afterDailyFarm
+    val needsTower = onlyTower || afterTower
+
     val levelVal = if (tel.has("level") && !tel.isNull("level")) tel.optInt("level", 0) else 0
     val lowLevel = levelVal in 1 until 20
 
-    val dtOk = !ac.dt || lowLevel || tel.optBoolean("dtDone", false) || tel.optString("daTauQuest", "").contains("(Xong)")
-    val pbOk = !ac.pb || tel.optBoolean("pbDone", false)
+    val dtOk = onlyTower || !ac.dt || lowLevel || tel.optBoolean("dtDone", false) || tel.optString("daTauQuest", "").contains("(Xong)")
+    val pbOk = onlyTower || !ac.pb || tel.optBoolean("pbDone", false)
 
     val knbCap = ac.knbMua.coerceIn(0, 1000)
     val knbRemNull = !tel.has("knbRem") || tel.isNull("knbRem")
@@ -322,20 +326,22 @@ fun evaluateAccountFarmDone(
     } else {
         tel.has("goldNow") && !tel.isNull("goldNow") && tel.optLong("goldNow", Long.MAX_VALUE) < 10_000L
     }
-    val knbOk = knbCap == 0 ||
+    val knbOk = onlyTower ||
+        knbCap == 0 ||
         lowLevel ||
         tel.optBoolean("knbFlagDone", false) ||
         tel.optInt("knbDone", 0) >= knbCap ||
         knbRemZero ||
         cantAffordSynced
 
-    val needsDhb = ac.doiNguyenLieu.any { normNoAccent(it).contains("dai hong bao") }
+    val needsDhb = !onlyTower && ac.doiNguyenLieu.any { normNoAccent(it).contains("dai hong bao") }
     val dhbExchangedOk = !needsDhb ||
         tel.optInt("dhbDone", 0) >= 1 ||
         tel.optBoolean("evAllDone", false) ||
         tel.optBoolean("dhbUnavailable", false) ||
         tel.optString("daiHongBao", "").startsWith("1/")
-    val dhbOpenedOk = !ac.dungDaiHongBao || tel.optInt("dhbInBag", 0) == 0
+    val dhbOpenedOk = onlyTower || !ac.dungDaiHongBao || tel.optInt("dhbInBag", 0) == 0
+    val towerOk = !needsTower || tel.optBoolean("towerDone", false)
 
     val waitingFor = mutableListOf<String>()
     if (!dtOk) waitingFor.add("DT")
@@ -343,6 +349,7 @@ fun evaluateAccountFarmDone(
     if (!knbOk) waitingFor.add("KNB")
     if (!dhbExchangedOk) waitingFor.add("ĐHB")
     if (!dhbOpenedOk) waitingFor.add("Mở ĐHB")
+    if (!towerOk) waitingFor.add("Leo Tháp")
 
     return if (waitingFor.isEmpty()) {
         FarmDoneEval(done = true, reason = "COMPLETE", waitingFor = emptyList())

@@ -301,6 +301,59 @@ class ShiftSchedulerAndStoreTest {
         )
         assertTrue(evaluateAccountFarmDone(acc, lowLevelRt, settings, "2026-12-10", now).done)
 
+        // Chỉ Leo Tháp (thapNeDon = true, thapAfterMode = ORBIT) waits solely for towerDone
+        val accOnlyTower = store.upsertAccount(
+            JSONObject()
+                .put("id", "t_only")
+                .put("username", "t_only")
+                .put(
+                    "autoConfig",
+                    AutoConfig.compactFarmPreset().toJson()
+                        .put("thapNeDon", true)
+                        .put("thapAfterMode", "ORBIT")
+                        .put("thapNeDonStyle", "RANGED")
+                )
+        )
+        val towerWaitRt = lowLevelRt.copy(
+            accountId = accOnlyTower.id,
+            telemetry = JSONObject().put("dtDone", false).put("pbDone", false).put("towerDone", false)
+        )
+        val evalOnlyWait = evaluateAccountFarmDone(accOnlyTower, towerWaitRt, settings, "2026-12-10", now)
+        assertFalse(evalOnlyWait.done)
+        assertEquals(listOf("Leo Tháp"), evalOnlyWait.waitingFor)
+
+        val towerDoneRt = towerWaitRt.copy(
+            telemetry = JSONObject().put("dtDone", false).put("pbDone", false).put("towerDone", true)
+        )
+        assertTrue(evaluateAccountFarmDone(accOnlyTower, towerDoneRt, settings, "2026-12-10", now).done)
+
+        // Xong hoạt động -> Leo Tháp (afterDailyEnabled = true, thap = true, afterDailyFarm = false)
+        val accAfterTower = store.upsertAccount(
+            JSONObject()
+                .put("id", "t_after")
+                .put("username", "t_after")
+                .put(
+                    "autoConfig",
+                    AutoConfig.compactFarmPreset().toJson()
+                        .put("afterDailyEnabled", true)
+                        .put("afterDailyFarm", false)
+                        .put("thap", true)
+                        .put("thapAfterMode", "ORBIT")
+                )
+        )
+        val afterWaitRt = doneRt.copy(
+            accountId = accAfterTower.id,
+            telemetry = JSONObject(doneRt.telemetry.toString()).put("towerDone", false)
+        )
+        val evalAfterWait = evaluateAccountFarmDone(accAfterTower, afterWaitRt, settings, "2026-12-10", now)
+        assertFalse(evalAfterWait.done)
+        assertEquals(listOf("Leo Tháp"), evalAfterWait.waitingFor)
+
+        val afterDoneRt = afterWaitRt.copy(
+            telemetry = JSONObject(doneRt.telemetry.toString()).put("towerDone", true)
+        )
+        assertTrue(evaluateAccountFarmDone(accAfterTower, afterDoneRt, settings, "2026-12-10", now).done)
+
         // Timeout fallback
         val timeoutRt = busyRt.copy(startedAt = now - (settings.maxMinutesPerAccount * 60_000L + 10_000L))
         val evalTimeout = evaluateAccountFarmDone(acc, timeoutRt, settings, "2026-12-10", now)
