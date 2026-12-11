@@ -177,9 +177,16 @@ class InspectActivity : Activity() {
 
         val injectStorageScript = """
             (function(){try{
+              window.__pcVisibleInspect = true;
               var dl = $localJson;
               if (dl && typeof dl === 'object') {
-                for (var k in dl) if (Object.prototype.hasOwnProperty.call(dl, k)) localStorage.setItem(k, dl[k]);
+                for (var k in dl) if (Object.prototype.hasOwnProperty.call(dl, k)) {
+                  var val = dl[k];
+                  if (k === 'jxidle_ui' && typeof val === 'string') {
+                    try { var u = JSON.parse(val); if (u && typeof u === 'object') { u.black = false; val = JSON.stringify(u); } } catch(eU) {}
+                  }
+                  localStorage.setItem(k, val);
+                }
               }
               var ds = $sessionJson;
               if (ds && typeof ds === 'object') {

@@ -929,7 +929,7 @@ class CoordinatorService : Service() {
         rt.launchGen++
         val slotIdx = rt.slotIndex
         var uyThacStarted = false
-        val enableUyThac = allowUyThac && (acc?.autoConfig?.uyThacWhenOut != false)
+        val enableUyThac = allowUyThac && (acc?.autoConfig?.uyThacWhenOut == true)
         if (slotIdx in 1..MAX_ACCOUNTS_PER_IP) {
             val sc = slotConns[slotIdx]
             val messenger = sc?.serviceMessenger

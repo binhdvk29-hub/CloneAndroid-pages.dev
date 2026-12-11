@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
@@ -93,6 +94,29 @@ class MainActivity : Activity() {
                 false
             }
         }
+
+        @JavascriptInterface
+        fun setScreenDimMode(enabled: Boolean): Boolean {
+            runOnUiThread {
+                applyScreenDim(enabled)
+            }
+            return true
+        }
+    }
+
+    private fun applyScreenDim(enabled: Boolean) {
+        try {
+            val lp = window.attributes
+            if (enabled) {
+                lp.screenBrightness = 0.01f
+                window.attributes = lp
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = lp
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        } catch (_: Throwable) {}
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -221,6 +245,11 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onPause() {
+        applyScreenDim(false)
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations) {
@@ -268,6 +297,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        applyScreenDim(false)
         bgReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
         bgReleaseRunnable = null
         try { unregisterReceiver(exitReceiver) } catch (_: Throwable) {}

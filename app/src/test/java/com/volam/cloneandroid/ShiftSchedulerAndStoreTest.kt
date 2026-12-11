@@ -669,7 +669,8 @@ class ShiftSchedulerAndStoreTest {
         )
         assertTrue(emaAcc.autoConfig.lienDau)
         assertEquals(2, emaAcc.autoConfig.lienDauMua)
-        assertTrue(emaAcc.autoConfig.uyThacWhenOut)
+        assertFalse(emaAcc.autoConfig.uyThacWhenOut)
+        assertTrue(emaAcc.autoConfig.treoMayToiManHinh)
 
         store.updateAccountTowerMetrics(emaAcc.id, speedFpm = 10.0, speedDate = vnDate, floorToday = 300, absFloor = 4300, nowMs = now)
         store.updateAccountTowerMetrics(emaAcc.id, speedFpm = 20.0, speedDate = vnDate, floorToday = 500, absFloor = 4500, nowMs = now + 60_000L)

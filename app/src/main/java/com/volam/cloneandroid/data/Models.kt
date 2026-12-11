@@ -52,7 +52,8 @@ data class AutoConfig(
     val afterTowerStMax: Int = 0,
     val lienDau: Boolean = false,
     val lienDauMua: Int = 0,
-    val uyThacWhenOut: Boolean = true
+    val uyThacWhenOut: Boolean = false,
+    val treoMayToiManHinh: Boolean = true
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("on", on)
@@ -97,6 +98,7 @@ data class AutoConfig(
         put("lienDau", lienDau)
         put("lienDauMua", lienDauMua)
         put("uyThacWhenOut", uyThacWhenOut)
+        put("treoMayToiManHinh", treoMayToiManHinh)
     }
 
     fun mergePatch(patch: JSONObject): AutoConfig {
@@ -151,7 +153,8 @@ data class AutoConfig(
             afterTowerStMax = if (patch.has("afterTowerStMax")) patch.optInt("afterTowerStMax", afterTowerStMax) else afterTowerStMax,
             lienDau = if (patch.has("lienDau")) patch.optBoolean("lienDau", lienDau) else lienDau,
             lienDauMua = if (patch.has("lienDauMua")) patch.optInt("lienDauMua", lienDauMua).coerceIn(0, 20) else lienDauMua,
-            uyThacWhenOut = if (patch.has("uyThacWhenOut")) patch.optBoolean("uyThacWhenOut", uyThacWhenOut) else uyThacWhenOut
+            uyThacWhenOut = if (patch.has("uyThacWhenOut")) patch.optBoolean("uyThacWhenOut", uyThacWhenOut) else uyThacWhenOut,
+            treoMayToiManHinh = if (patch.has("treoMayToiManHinh")) patch.optBoolean("treoMayToiManHinh", treoMayToiManHinh) else treoMayToiManHinh
         )
     }
 
