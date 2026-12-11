@@ -446,7 +446,7 @@ data class AppSettings(
     val bossHkSchedulerEnabled: Boolean = true,
     val bossHkMode: String = "AUTO",
     val bossHkPrepMinutes: Int = 3,
-    val bossHkMaxFightMinutes: Int = 7,
+    val bossHkMaxFightMinutes: Int = 0,
     val bossHkBurstMaxTabs: Int = 8,
     val githubRepo: String = DEFAULT_GITHUB_REPO,
     val githubBranch: String = "main"
@@ -502,7 +502,7 @@ data class AppSettings(
             bossHkSchedulerEnabled = if (patch.has("bossHkSchedulerEnabled")) patch.optBoolean("bossHkSchedulerEnabled", bossHkSchedulerEnabled) else bossHkSchedulerEnabled,
             bossHkMode = if (rawBossMode in listOf("AUTO", "RELAY_WAVE", "ALL_GROUPS_BURST")) rawBossMode else "AUTO",
             bossHkPrepMinutes = (if (patch.has("bossHkPrepMinutes")) patch.optInt("bossHkPrepMinutes", bossHkPrepMinutes) else bossHkPrepMinutes).coerceIn(1, 10),
-            bossHkMaxFightMinutes = (if (patch.has("bossHkMaxFightMinutes")) patch.optInt("bossHkMaxFightMinutes", bossHkMaxFightMinutes) else bossHkMaxFightMinutes).coerceIn(2, 20),
+            bossHkMaxFightMinutes = (if (patch.has("bossHkMaxFightMinutes")) patch.optInt("bossHkMaxFightMinutes", bossHkMaxFightMinutes) else bossHkMaxFightMinutes).coerceIn(0, 30),
             bossHkBurstMaxTabs = (if (patch.has("bossHkBurstMaxTabs")) patch.optInt("bossHkBurstMaxTabs", bossHkBurstMaxTabs) else bossHkBurstMaxTabs).coerceIn(2, 16),
             githubRepo = (if (patch.has("githubRepo")) patch.optString("githubRepo", githubRepo) else githubRepo).trim().ifBlank { DEFAULT_GITHUB_REPO },
             githubBranch = (if (patch.has("githubBranch")) patch.optString("githubBranch", githubBranch) else githubBranch).trim().ifBlank { "main" }
@@ -539,6 +539,7 @@ data class WorkerRuntimeState(
     var finishingOut: Boolean = false,
     var bossSlotStartedAt: Long = 0L,
     var bossSlotTrackedId: String = "",
+    var bossSlotTimedId: String = "",
     var dhbDoneSeenAt: Long = 0L
 )
 
@@ -656,14 +657,74 @@ fun parseProxyInput(raw: String?): ParsedProxy {
     return ParsedProxy("$scheme://$host:$port", user, pass)
 }
 
-fun parseBulkAccounts(
+data class ParsedBulkRow(
+    val account: AccountRecord,
+    val hasKeepRunningFlag: Boolean
+)
+
+private fun parseKeepRunningFlag(raw: String?): Boolean? {
+    val s = (raw ?: "").trim().lowercase()
+    return when {
+        s in listOf("1", "true", "yes", "y", "keep", "giu", "on") -> true
+        s in listOf("0", "false", "no", "n", "off", "khong") -> false
+        else -> null
+    }
+}
+
+fun parseBulkAccountRows(
     text: String,
     defaultRole: String = "CLONE",
     defaultProxyGroupId: String = "direct",
     defaultMainAccountId: String = ""
-): List<AccountRecord> {
-    val out = ArrayList<AccountRecord>()
-    for (rawLine in text.split(Regex("\\r?\\n"))) {
+): List<ParsedBulkRow> {
+    val rawStr = text.trim()
+    if (rawStr.isEmpty()) return emptyList()
+    val out = ArrayList<ParsedBulkRow>()
+    if (rawStr.startsWith("[") || rawStr.startsWith("{")) {
+        try {
+            val arr = if (rawStr.startsWith("[")) {
+                JSONArray(rawStr)
+            } else {
+                JSONObject(rawStr).optJSONArray("accounts")
+            }
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val username = item.optString("username", "").trim()
+                    val password = item.optString("password", "").trim()
+                    if (username.isEmpty() || password.isEmpty()) continue
+                    val roleRaw = item.optString("role", defaultRole).trim().ifEmpty { defaultRole }.uppercase()
+                    val role = if (roleRaw == "MAIN") "MAIN" else "CLONE"
+                    val proxyGroupId = item.optString("proxyGroupId", defaultProxyGroupId).trim().ifEmpty { defaultProxyGroupId }
+                    val charName = item.optString("charName", "").trim()
+                    val hasKeep = item.has("keepRunningAfterDaily") || item.has("keepRunning")
+                    val keepFlag = when {
+                        item.has("keepRunningAfterDaily") -> item.optBoolean("keepRunningAfterDaily", false)
+                        item.has("keepRunning") -> item.optBoolean("keepRunning", false)
+                        else -> false
+                    }
+                    out.add(
+                        ParsedBulkRow(
+                            account = AccountRecord(
+                                username = username,
+                                password = password,
+                                role = role,
+                                proxyGroupId = proxyGroupId,
+                                charName = charName,
+                                mainAccountId = item.optString("mainAccountId", defaultMainAccountId),
+                                keepRunningAfterDaily = keepFlag,
+                                autoConfig = AutoConfig.defaultForRole(role)
+                            ),
+                            hasKeepRunningFlag = hasKeep
+                        )
+                    )
+                }
+                return out
+            }
+        } catch (_: Throwable) {}
+    }
+
+    for (rawLine in rawStr.split(Regex("\\r?\\n"))) {
         val line = rawLine.trim()
         if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
         val sep = when {
@@ -681,17 +742,30 @@ fun parseBulkAccounts(
         val role = if (roleRaw == "MAIN") "MAIN" else "CLONE"
         val proxyGroupId = parts.getOrNull(3)?.trim()?.takeIf { it.isNotEmpty() } ?: defaultProxyGroupId
         val charName = parts.getOrNull(4)?.trim() ?: ""
+        val keepParsed = parseKeepRunningFlag(parts.getOrNull(5))
         out.add(
-            AccountRecord(
-                username = username,
-                password = password,
-                role = role,
-                proxyGroupId = proxyGroupId,
-                charName = charName,
-                mainAccountId = defaultMainAccountId,
-                autoConfig = AutoConfig.defaultForRole(role)
+            ParsedBulkRow(
+                account = AccountRecord(
+                    username = username,
+                    password = password,
+                    role = role,
+                    proxyGroupId = proxyGroupId,
+                    charName = charName,
+                    mainAccountId = defaultMainAccountId,
+                    keepRunningAfterDaily = (keepParsed == true),
+                    autoConfig = AutoConfig.defaultForRole(role)
+                ),
+                hasKeepRunningFlag = (keepParsed != null)
             )
         )
     }
     return out
 }
+
+fun parseBulkAccounts(
+    text: String,
+    defaultRole: String = "CLONE",
+    defaultProxyGroupId: String = "direct",
+    defaultMainAccountId: String = ""
+): List<AccountRecord> =
+    parseBulkAccountRows(text, defaultRole, defaultProxyGroupId, defaultMainAccountId).map { it.account }

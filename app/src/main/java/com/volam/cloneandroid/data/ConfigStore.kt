@@ -159,27 +159,66 @@ class ConfigStore(private val dataDir: File) {
         acc
     }
 
+    data class BulkImportResult(
+        val added: List<AccountRecord>,
+        val skipped: List<String>,
+        val updated: List<AccountRecord> = emptyList()
+    )
+
+    fun exportAccountsText(): String = synchronized(lock) {
+        val sb = StringBuilder()
+        sb.appendLine("# Clone PC / Android pages.dev - File luu danh sach tai khoan")
+        sb.appendLine("# Dinh dang: username|password|role(MAIN/CLONE)|proxyGroupId|charName|keepRunning(1/0)")
+        for (acc in accounts) {
+            sb.append(acc.username).append('|')
+                .append(acc.password).append('|')
+                .append(acc.role).append('|')
+                .append(acc.proxyGroupId.ifBlank { "direct" }).append('|')
+                .append(acc.charName).append('|')
+                .append(if (acc.keepRunningAfterDaily) "1" else "0")
+                .append('\n')
+        }
+        sb.toString()
+    }
+
     fun bulkImportAccounts(
         text: String,
         defaultRole: String = "CLONE",
         defaultProxyGroupId: String = "direct",
-        defaultMainAccountId: String = ""
-    ): Pair<List<AccountRecord>, List<String>> = synchronized(lock) {
-        val parsed = parseBulkAccounts(text, defaultRole, defaultProxyGroupId, defaultMainAccountId)
+        defaultMainAccountId: String = "",
+        updateExisting: Boolean = false
+    ): BulkImportResult = synchronized(lock) {
+        val parsedRows = parseBulkAccountRows(text, defaultRole, defaultProxyGroupId, defaultMainAccountId)
         val added = ArrayList<AccountRecord>()
+        val updated = ArrayList<AccountRecord>()
         val skipped = ArrayList<String>()
-        for (acc in parsed) {
-            if (accounts.any { it.username.equals(acc.username, ignoreCase = true) }) {
-                skipped.add(acc.username)
+        for (row in parsedRows) {
+            val acc = row.account
+            val validProxy = if (proxyGroups.any { it.id == acc.proxyGroupId }) acc.proxyGroupId else "direct"
+            val idx = accounts.indexOfFirst { it.username.equals(acc.username, ignoreCase = true) }
+            if (idx >= 0) {
+                if (!updateExisting) {
+                    skipped.add(acc.username)
+                    continue
+                }
+                val existing = accounts[idx]
+                val nextAcc = existing.copy(
+                    password = if (acc.password.isNotEmpty() && acc.password != "••••••") acc.password else existing.password,
+                    role = acc.role,
+                    proxyGroupId = validProxy,
+                    charName = acc.charName.ifEmpty { existing.charName },
+                    keepRunningAfterDaily = if (row.hasKeepRunningFlag) acc.keepRunningAfterDaily else existing.keepRunningAfterDaily
+                )
+                accounts[idx] = nextAcc
+                updated.add(nextAcc)
                 continue
             }
-            val validProxy = if (proxyGroups.any { it.id == acc.proxyGroupId }) acc.proxyGroupId else "direct"
             val fixed = if (validProxy != acc.proxyGroupId) acc.copy(proxyGroupId = validProxy) else acc
             accounts.add(fixed)
             added.add(fixed)
         }
-        if (added.isNotEmpty()) saveLocked()
-        added to skipped
+        if (added.isNotEmpty() || updated.isNotEmpty()) saveLocked()
+        BulkImportResult(added = added, skipped = skipped, updated = updated)
     }
 
     fun deleteAccount(id: String) = synchronized(lock) {

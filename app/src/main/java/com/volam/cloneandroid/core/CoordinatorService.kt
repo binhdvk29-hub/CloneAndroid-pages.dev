@@ -44,6 +44,7 @@ import com.volam.cloneandroid.worker.slotServiceClassForIndex
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -110,6 +111,19 @@ class CoordinatorService : Service() {
 
     @Volatile
     private var lastBossMode: String = ""
+
+    @Volatile
+    private var completedBossSlotId: String = ""
+
+    @Volatile
+    private var bossTimedOutSlotId: String = ""
+
+    private val bossTimedOutIds = Collections.synchronizedSet(HashSet<String>())
+    private var bossStatsDate: String = ""
+    private var bossStatsSlotId: String = ""
+    private val bossSlotDurationsSec = ArrayList<Int>()
+    private val bossTodayDurationsSec = ArrayList<Int>()
+    private var bossStepDebounceJob: Job? = null
 
     @Volatile
     private var watchdogBusy: Boolean = false
@@ -517,10 +531,53 @@ class CoordinatorService : Service() {
                 if (cleared.isNotEmpty()) {
                     val vnDate = getVnClock().vnDate
                     store.markAccountBossSlotDone(accountId, cleared, vnDate)
+                    recordBossKillDuration(cleared, rt, vnDate)
+                    triggerImmediateSchedulerStep()
                 }
             }
         }
         emitState()
+    }
+
+    private fun recordBossKillDuration(slotId: String, rt: WorkerRuntimeState?, vnDate: String) {
+        val normSlot = normalizeSlotId(slotId)
+        if (normSlot.isEmpty()) return
+        synchronized(bossSlotDurationsSec) {
+            if (bossStatsDate != vnDate) {
+                bossStatsDate = vnDate
+                bossTodayDurationsSec.clear()
+                bossStatsSlotId = ""
+                bossSlotDurationsSec.clear()
+            }
+            if (bossStatsSlotId != normSlot) {
+                bossStatsSlotId = normSlot
+                bossSlotDurationsSec.clear()
+            }
+            if (rt != null && rt.bossSlotTimedId == normSlot) return
+            if (rt != null) rt.bossSlotTimedId = normSlot
+            val baseAt = when {
+                rt != null && rt.bossSlotStartedAt > 0L -> rt.bossSlotStartedAt
+                rt?.startedAt != null && rt.startedAt!! > 0L -> rt.startedAt!!
+                else -> 0L
+            }
+            if (baseAt <= 0L) return
+            val durSec = ((System.currentTimeMillis() - baseAt) / 1000L).toInt().coerceIn(1, 1800)
+            bossSlotDurationsSec.add(durSec)
+            if (bossSlotDurationsSec.size > 500) bossSlotDurationsSec.removeAt(0)
+            bossTodayDurationsSec.add(durSec)
+            if (bossTodayDurationsSec.size > 500) bossTodayDurationsSec.removeAt(0)
+        }
+    }
+
+    private fun triggerImmediateSchedulerStep() {
+        if (!schedulerRunning) return
+        if (bossStepDebounceJob?.isActive == true) return
+        bossStepDebounceJob = scope.launch {
+            delay(300L)
+            if (schedulerRunning && !watchdogBusy) {
+                try { runSchedulerStep() } catch (_: Throwable) {}
+            }
+        }
     }
 
     private fun onCharNameDetected(accountId: String, rawName: String): Boolean {
@@ -1200,69 +1257,116 @@ class CoordinatorService : Service() {
         val proxyGroups = store.listProxyGroups()
         val vnClock = getVnClock()
         val bossWin = if (settings.bossHkSchedulerEnabled) {
-            getBossHkWindow(prepMinutes = settings.bossHkPrepMinutes, durationMinutes = 20)
+            getBossHkWindow(prepMinutes = settings.bossHkPrepMinutes, durationMinutes = BOSS_HK_DURATION_MIN)
         } else {
             BossHkWindow(active = false, phase = "IDLE")
         }
 
-        // Branch 1: Boss Hoàng Kim Preemption (Methods A & B)
-        if (bossWin.active) {
-            var pausedIds = getPausedIdsSet()
-            var activeNonPaused = getRunningAccountsList().filter { !pausedIds.contains(it.id) }
-            var wavePlan = selectBossHkWavePlan(accounts, activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate)
-
-            if (lastBossSlotId != bossWin.slotId || lastBossMode != wavePlan.effectiveMode) {
-                lastBossSlotId = bossWin.slotId
-                lastBossMode = wavePlan.effectiveMode
-                val modeDesc = if (wavePlan.effectiveMode == "ALL_GROUPS_BURST") "Phương án B: Bung đa Proxy" else "Phương án A: Tiếp sức từng đợt"
-                logMsg(null, "👹 Khung giờ Boss Hoàng Kim ${bossWin.label} ($modeDesc) — ${wavePlan.doneCount}/${wavePlan.totalEnabled} acc đã xong")
-            }
-
-            val maxFightMs = settings.bossHkMaxFightMinutes.coerceAtLeast(2) * 60_000L
-            val stopIds = wavePlan.toStop.map { it.id }.toSet()
-
-            for (acc in activeNonPaused) {
-                val rt = runtimeFor(acc.id)
-                if (rt.bossSlotTrackedId != bossWin.slotId) {
-                    rt.bossSlotTrackedId = bossWin.slotId
-                    rt.bossSlotStartedAt = 0L
-                }
-                if (bossWin.phase == "FIGHT" && rt.status == "RUNNING" && rt.bossSlotStartedAt == 0L) {
-                    rt.bossSlotStartedAt = System.currentTimeMillis()
-                }
-                if (rt.finishingOut || rt.status != "RUNNING") continue
-
-                val clearedDb = hasClearedBossSlot(acc, rt, bossWin, vnClock.vnDate)
-                val timedOutFight = bossWin.phase == "FIGHT" && wavePlan.pendingCount > 0 &&
-                    rt.bossSlotStartedAt > 0L && (System.currentTimeMillis() - rt.bossSlotStartedAt) >= maxFightMs
-                if ((clearedDb || timedOutFight || stopIds.contains(acc.id)) &&
-                    (wavePlan.pendingCount > 0 || acc.dailyProgress.farmDoneDate == vnClock.vnDate)
-                ) {
-                    rt.finishingOut = true
-                    if (acc.transferConfig.enabled && rt.startedAt != null && (System.currentTimeMillis() - rt.startedAt!!) >= 30_000L) {
-                        runTransferForAccount(acc.id)
-                    }
-                    stopAccount(acc.id, gracefulLogout = true)
-                    logMsg(acc.id, "👹 [${acc.username}] Đã xong lượt Boss HK ${bossWin.label} → nhường slot!")
-                }
-            }
-
-            pausedIds = getPausedIdsSet()
-            activeNonPaused = getRunningAccountsList().filter { !pausedIds.contains(it.id) }
-            wavePlan = selectBossHkWavePlan(store.listAccounts(), activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate)
-            for (acc in wavePlan.toStart) {
-                try {
-                    startAccount(acc.id, maxTabsOverride = wavePlan.globalBossCap)
-                } catch (_: Exception) {}
-            }
-            return
+        if (!bossWin.active && completedBossSlotId.isNotEmpty()) {
+            completedBossSlotId = ""
         }
 
-        // Branch 2: Normal Hours
-        if (lastBossSlotId.isNotEmpty()) {
+        val useBossWindow = bossWin.active && completedBossSlotId != bossWin.slotId
+
+        // Branch 1: Boss Hoàng Kim Preemption (30m relay, Auto Party Farm, Methods A & B)
+        if (useBossWindow) {
+            if (bossTimedOutSlotId != bossWin.slotId) {
+                bossTimedOutSlotId = bossWin.slotId
+                bossTimedOutIds.clear()
+            }
+            var pausedIds = getPausedIdsSet()
+            var activeNonPaused = getRunningAccountsList().filter { !pausedIds.contains(it.id) }
+            val timedOutCopy = synchronized(bossTimedOutIds) { bossTimedOutIds.toSet() }
+            var wavePlan = selectBossHkWavePlan(accounts, activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutCopy)
+
+            if (wavePlan.totalEnabled > 0 && wavePlan.pendingCount == 0) {
+                completedBossSlotId = bossWin.slotId
+                logMsg(null, "🏆 Hoàn thành Boss HK ${bossWin.label} cho 100% tài khoản (${wavePlan.doneCount}/${wavePlan.totalEnabled}) sớm → chuyển ngay sang quét nhật ký & chạy lại!")
+            } else {
+                if (lastBossSlotId != bossWin.slotId || lastBossMode != wavePlan.effectiveMode) {
+                    lastBossSlotId = bossWin.slotId
+                    lastBossMode = wavePlan.effectiveMode
+                    val modeDesc = if (wavePlan.effectiveMode == "ALL_GROUPS_BURST") "Phương án B: Bung đa Proxy" else "Phương án A: Tiếp sức từng đợt"
+                    logMsg(null, "👹 Khung giờ Boss Hoàng Kim ${bossWin.label} (30p · Luyện công tổ đội · $modeDesc) — ${wavePlan.doneCount}/${wavePlan.totalEnabled} acc đã xong")
+                }
+
+                val maxFightMin = settings.bossHkMaxFightMinutes.coerceAtLeast(0)
+                val maxFightMs = maxFightMin * 60_000L
+                val stopIds = wavePlan.toStop.map { it.id }.toSet()
+
+                for (acc in activeNonPaused) {
+                    val rt = runtimeFor(acc.id)
+                    if (rt.bossSlotTrackedId != bossWin.slotId) {
+                        rt.bossSlotTrackedId = bossWin.slotId
+                        rt.bossSlotStartedAt = 0L
+                    }
+                    if (bossWin.phase == "FIGHT" && rt.status == "RUNNING" && rt.bossSlotStartedAt == 0L) {
+                        rt.bossSlotStartedAt = System.currentTimeMillis()
+                    }
+                    if (rt.finishingOut || rt.status != "RUNNING") continue
+
+                    val clearedDb = hasClearedBossSlot(acc, rt, bossWin, vnClock.vnDate)
+                    if (clearedDb) {
+                        store.markAccountBossSlotDone(acc.id, bossWin.slotId, vnClock.vnDate)
+                        recordBossKillDuration(bossWin.slotId, rt, vnClock.vnDate)
+                    }
+                    val timedOutFight = maxFightMin > 0 && bossWin.phase == "FIGHT" && wavePlan.pendingCount > 0 &&
+                        rt.bossSlotStartedAt > 0L && (System.currentTimeMillis() - rt.bossSlotStartedAt) >= maxFightMs
+                    if (timedOutFight) {
+                        bossTimedOutIds.add(acc.id)
+                    }
+                    if ((clearedDb || timedOutFight || stopIds.contains(acc.id)) && wavePlan.pendingCount > 0) {
+                        // Trong 30p Boss HK: xong Boss là out ngay nhường slot (kể cả Giữ chạy & MAIN), KHÔNG gửi Thư làm trễ slot
+                        rt.finishingOut = true
+                        stopAccount(acc.id, gracefulLogout = true)
+                        val msg = if (timedOutFight && !clearedDb) {
+                            "⏱ [${acc.username}] Đánh Boss HK ${bossWin.label} quá ${maxFightMin}p → tạm đẩy cuối hàng chờ nhường slot!"
+                        } else {
+                            "👹 [${acc.username}] Đã hạ Boss HK ${bossWin.label} → out ngay nhường slot (${wavePlan.doneCount}/${wavePlan.totalEnabled})!"
+                        }
+                        logMsg(acc.id, msg)
+                    }
+                }
+
+                pausedIds = getPausedIdsSet()
+                activeNonPaused = getRunningAccountsList().filter { !pausedIds.contains(it.id) }
+                val timedOutNext = synchronized(bossTimedOutIds) { bossTimedOutIds.toSet() }
+                wavePlan = selectBossHkWavePlan(store.listAccounts(), activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutNext)
+                for (acc in wavePlan.toStart) {
+                    try {
+                        startAccount(acc.id, maxTabsOverride = wavePlan.globalBossCap)
+                    } catch (_: Exception) {}
+                }
+                return
+            }
+        }
+
+        // Branch 2: Normal Hours (outside Boss HK window or 100% completed early)
+        val justExitedBoss = lastBossSlotId.isNotEmpty()
+        if (justExitedBoss) {
             lastBossSlotId = ""
             lastBossMode = ""
-            logMsg(null, "✅ Kết thúc khung giờ Boss HK → trở về chế độ Farm Gọn Cuốn Chiếu")
+            bossTimedOutIds.clear()
+            bossTimedOutSlotId = ""
+            logMsg(null, "✅ Kết thúc khung giờ Boss HK → quét lại nhật ký ngày, mở lại acc Giữ chạy & các acc chưa xong việc ngày")
+            if (settings.schedulerMode != "FIXED_SHIFT") {
+                val pausedNow = getPausedIdsSet()
+                for (acc in store.listAccounts()) {
+                    if (pausedNow.contains(acc.id)) continue
+                    val rt = workers[acc.id] ?: continue
+                    if (rt.status !in listOf("STARTING", "LOGGING_IN", "RUNNING") || rt.finishingOut) continue
+                    val isDoneToday = acc.dailyProgress.farmDoneDate == vnClock.vnDate
+                    val keepPinned = acc.keepRunningAfterDaily || (acc.role == "MAIN" && !settings.mainYieldSlotWhenDone)
+                    if (isDoneToday && !keepPinned) {
+                        rt.finishingOut = true
+                        if (rt.status == "RUNNING" && acc.transferConfig.enabled && rt.startedAt != null && (System.currentTimeMillis() - rt.startedAt!!) >= 30_000L) {
+                            runTransferForAccount(acc.id)
+                        }
+                        stopAccount(acc.id, gracefulLogout = true)
+                        logMsg(acc.id, "🔄 [Hậu Boss] [${acc.username}] Đã xong HĐ ngày (không Giữ chạy) → nhường slot cho Giữ chạy & acc còn việc ngày")
+                    }
+                }
+            }
         }
 
         if (settings.schedulerMode == "FIXED_SHIFT") {
@@ -1547,10 +1651,22 @@ class CoordinatorService : Service() {
 
         val enabledAccounts = accounts.filter { it.enabled }
         val farmDoneCount = enabledAccounts.count { it.dailyProgress.farmDoneDate == vnClock.vnDate }
-        val bossWin = getBossHkWindow(prepMinutes = settings.bossHkPrepMinutes, durationMinutes = 20)
+        val bossWin = getBossHkWindow(prepMinutes = settings.bossHkPrepMinutes, durationMinutes = BOSS_HK_DURATION_MIN)
         val paused = getPausedIdsSet()
         val nonPausedRunning = getRunningAccountsList().filter { !paused.contains(it.id) }
-        val bossPlan = selectBossHkWavePlan(accounts, nonPausedRunning, paused, proxyGroups, settings, bossWin, vnClock.vnDate)
+        val timedOutSnap = synchronized(bossTimedOutIds) { bossTimedOutIds.toSet() }
+        val bossPlan = selectBossHkWavePlan(accounts, nonPausedRunning, paused, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutSnap)
+        val totalKillsToday = enabledAccounts.sumOf {
+            if (it.dailyProgress.bossHkKillsDate == vnClock.vnDate) it.dailyProgress.bossHkKillsToday else 0
+        }
+        val avgKillSec = synchronized(bossSlotDurationsSec) {
+            val samples = when {
+                bossWin.active && bossStatsSlotId == bossWin.slotId && bossSlotDurationsSec.isNotEmpty() -> bossSlotDurationsSec
+                bossStatsDate == vnClock.vnDate && bossTodayDurationsSec.isNotEmpty() -> bossTodayDurationsSec
+                else -> emptyList()
+            }
+            if (samples.isNotEmpty()) (samples.sum().toDouble() / samples.size).toInt() else 0
+        }
 
         val logsArr = JSONArray()
         logs.takeLast(100).forEach { logsArr.put(it.toJson()) }
@@ -1577,6 +1693,10 @@ class CoordinatorService : Service() {
                     put("doneCount", bossPlan.doneCount)
                     put("pendingCount", bossPlan.pendingCount)
                     put("totalEnabled", bossPlan.totalEnabled)
+                    put("totalKillsToday", totalKillsToday)
+                    put("avgKillSec", avgKillSec)
+                    put("completedEarly", bossWin.active && completedBossSlotId == bossWin.slotId)
+                    put("maxFightMinutes", settings.bossHkMaxFightMinutes)
                 })
             })
             put("logs", logsArr)

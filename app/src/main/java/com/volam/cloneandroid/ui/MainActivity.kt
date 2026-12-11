@@ -19,18 +19,27 @@ import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.volam.cloneandroid.core.CoordinatorService
 
 class MainActivity : Activity() {
 
+    companion object {
+        private const val REQ_OPEN_FILE = 201
+        private const val REQ_SAVE_FILE = 202
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var webView: WebView? = null
     private var bgReleaseRunnable: Runnable? = null
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingExportContent: String? = null
 
     private val exitReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -63,6 +72,24 @@ class MainActivity : Activity() {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 pm.isIgnoringBatteryOptimizations(packageName)
             } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun exportAccountsFile(filename: String, content: String): Boolean {
+            return try {
+                pendingExportContent = content
+                val safeName = filename.ifBlank { "volam-accounts.txt" }
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TITLE, safeName)
+                }
+                startActivityForResult(intent, REQ_SAVE_FILE)
+                true
+            } catch (_: Throwable) {
+                pendingExportContent = null
                 false
             }
         }
@@ -135,6 +162,31 @@ class MainActivity : Activity() {
                     result?.cancel()
                     return true
                 }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    fileChooserCallback?.onReceiveValue(null)
+                    fileChooserCallback = filePathCallback
+                    return try {
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(
+                                Intent.EXTRA_MIME_TYPES,
+                                arrayOf("text/plain", "text/csv", "application/json", "application/octet-stream")
+                            )
+                        }
+                        startActivityForResult(intent, REQ_OPEN_FILE)
+                        true
+                    } catch (_: Throwable) {
+                        fileChooserCallback = null
+                        filePathCallback?.onReceiveValue(null)
+                        false
+                    }
+                }
             }
         }
 
@@ -177,6 +229,37 @@ class MainActivity : Activity() {
             bgReleaseRunnable = r
             mainHandler.postDelayed(r, 10_000L)
         }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_OPEN_FILE) {
+            val cb = fileChooserCallback
+            fileChooserCallback = null
+            if (cb != null) {
+                val uri = if (resultCode == RESULT_OK) data?.data else null
+                cb.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+            }
+            return
+        }
+        if (requestCode == REQ_SAVE_FILE) {
+            val content = pendingExportContent
+            pendingExportContent = null
+            val uri = if (resultCode == RESULT_OK) data?.data else null
+            if (uri != null && content != null) {
+                try {
+                    contentResolver.openOutputStream(uri)?.use { os ->
+                        os.write(content.toByteArray(Charsets.UTF_8))
+                        os.flush()
+                    }
+                    Toast.makeText(this, "Đã xuất file danh sách tài khoản!", Toast.LENGTH_SHORT).show()
+                } catch (err: Throwable) {
+                    Toast.makeText(this, "Lỗi ghi file: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     @Deprecated("Deprecated in Java")

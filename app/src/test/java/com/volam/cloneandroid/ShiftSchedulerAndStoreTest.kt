@@ -144,23 +144,24 @@ class ShiftSchedulerAndStoreTest {
         assertEquals("2026-12-10_720", prep.slotId)
         assertEquals("12:00", prep.label)
 
-        val live1530 = getBossHkWindow(vnTimeMs(15, 35), prepMinutes = 3, durationMinutes = 20)
+        val live1530 = getBossHkWindow(vnTimeMs(15, 55), prepMinutes = 3)
         assertTrue(live1530.active)
         assertEquals("FIGHT", live1530.phase)
         assertEquals("2026-12-10_930", live1530.slotId)
         assertEquals("15:30", live1530.label)
+        assertEquals(5, live1530.minutesRemaining)
 
-        val live1930 = getBossHkWindow(vnTimeMs(19, 45), prepMinutes = 3, durationMinutes = 20)
+        val live1930 = getBossHkWindow(vnTimeMs(19, 45), prepMinutes = 3)
         assertTrue(live1930.active)
         assertEquals("2026-12-10_1170", live1930.slotId)
         assertEquals("19:30", live1930.label)
 
-        val live2200 = getBossHkWindow(vnTimeMs(22, 10), prepMinutes = 3, durationMinutes = 20)
+        val live2200 = getBossHkWindow(vnTimeMs(22, 29), prepMinutes = 3)
         assertTrue(live2200.active)
         assertEquals("2026-12-10_1320", live2200.slotId)
         assertEquals("22:00", live2200.label)
 
-        val idle = getBossHkWindow(vnTimeMs(14, 0), prepMinutes = 3, durationMinutes = 20)
+        val idle = getBossHkWindow(vnTimeMs(12, 30), prepMinutes = 3)
         assertFalse(idle.active)
         assertEquals("IDLE", idle.phase)
         assertEquals("15:30", idle.nextLabel)
@@ -543,7 +544,7 @@ class ShiftSchedulerAndStoreTest {
         val shiftPlan = buildShiftPlan(accounts, groups, settings)
         assertEquals(listOf("c1"), shiftPlan["direct"]!!.pinnedMains.map { it.id })
 
-        // Daily-pending accounts run first; once all done, keepRunningAfterDaily account c1 stays/comes online
+        // Option 1: keepRunningAfterDaily (c1) reopens FIRST, then remaining slot opens pending daily account (c4)
         val q1 = selectNextAccountsForDynamicQueue(
             accounts = accounts,
             runningIds = setOf(c2.id, c3.id),
@@ -551,7 +552,7 @@ class ShiftSchedulerAndStoreTest {
             settings = settings,
             vnDate = vnDate
         )
-        assertEquals(listOf(c4.id, c5.id), q1.toStart.map { it.account.id })
+        assertEquals(listOf(c1.id, c4.id), q1.toStart.map { it.account.id })
 
         listOf(c2, c3, c4, c5).forEach { store.markAccountFarmDone(it.id, vnDate) }
         val q2 = selectNextAccountsForDynamicQueue(
@@ -600,5 +601,41 @@ class ShiftSchedulerAndStoreTest {
         store.applyAutoToAllAccounts(JSONObject().put("thapOrbitSpeed", "TURBO"))
         val reloaded = ConfigStore(dir).apply { load() }
         assertEquals("TURBO", reloaded.getAccount("c1")!!.autoConfig.thapOrbitSpeed)
+    }
+
+    @Test
+    fun exportAndImportAccounts_roundTripsCrossPlatformAndPreservesUnlimitedBossFight() {
+        val dir = tempFolder.newFolder("export_import")
+        val store = ConfigStore(dir)
+        store.load()
+        assertEquals(0, store.getSettings().bossHkMaxFightMinutes)
+        val savedSet = store.updateSettings(JSONObject().put("bossHkMaxFightMinutes", 0))
+        assertEquals(0, savedSet.bossHkMaxFightMinutes)
+
+        store.upsertProxyGroup(JSONObject().put("id", "px1").put("name", "Proxy 1").put("rawProxy", "10.1.1.2:8080:u:p"))
+        val first = store.bulkImportAccounts("u1|p1|CLONE|direct|Ten1|0\nu2|p2|MAIN|px1|DaiCa|1")
+        assertEquals(2, first.added.size)
+        val id1 = first.added[0].id
+        store.markAccountFarmDone(id1, "2026-12-11")
+
+        val exported = store.exportAccountsText()
+        assertTrue(exported.contains("u1|p1|CLONE|direct|Ten1|0"))
+        assertTrue(exported.contains("u2|p2|MAIN|px1|DaiCa|1"))
+
+        val res = store.bulkImportAccounts(
+            text = "u1|p1New|MAIN|px1|TenMoi|1\nu3|p3|CLONE|direct||1",
+            updateExisting = true
+        )
+        assertEquals(1, res.added.size)
+        assertEquals(1, res.updated.size)
+
+        val reloaded = ConfigStore(dir).apply { load() }
+        val u1 = reloaded.getAccount(id1)!!
+        assertEquals("p1New", u1.password)
+        assertEquals("MAIN", u1.role)
+        assertEquals("px1", u1.proxyGroupId)
+        assertEquals("TenMoi", u1.charName)
+        assertTrue(u1.keepRunningAfterDaily)
+        assertEquals("2026-12-11", u1.dailyProgress.farmDoneDate)
     }
 }

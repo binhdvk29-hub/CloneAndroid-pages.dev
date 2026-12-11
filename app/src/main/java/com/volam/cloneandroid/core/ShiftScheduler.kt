@@ -11,6 +11,7 @@ import java.util.Calendar
 import java.util.TimeZone
 
 val BOSS_HK_SLOTS_MIN = intArrayOf(12 * 60, 15 * 60 + 30, 19 * 60 + 30, 22 * 60)
+const val BOSS_HK_DURATION_MIN = 30
 
 data class VnClock(
     val vnDate: String,
@@ -128,7 +129,7 @@ fun normalizeSlotId(slotId: String?): String {
 fun getBossHkWindow(
     nowMs: Long = System.currentTimeMillis(),
     prepMinutes: Int = 3,
-    durationMinutes: Int = 20
+    durationMinutes: Int = BOSS_HK_DURATION_MIN
 ): BossHkWindow {
     val prep = prepMinutes.coerceAtLeast(0)
     val dur = durationMinutes.coerceAtLeast(1)
@@ -393,7 +394,15 @@ fun selectNextAccountsForDynamicQueue(
             ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
         }
     }
-    // 2. Any enabled account not yet farmDone today
+    // 2. Option 1: Keep-running accounts reopen FIRST (after Boss HK or when slot frees)
+    for (acc in eligibleIdle) {
+        if (seen.contains(acc.id)) continue
+        if (acc.keepRunningAfterDaily) {
+            seen.add(acc.id)
+            ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
+        }
+    }
+    // 3. Any enabled account not yet farmDone today
     for (acc in eligibleIdle) {
         if (seen.contains(acc.id)) continue
         if (acc.dailyProgress.farmDoneDate != vnDate) {
@@ -401,7 +410,7 @@ fun selectNextAccountsForDynamicQueue(
             ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
         }
     }
-    // 3. Pending MAIN mail sweep
+    // 4. Pending MAIN mail sweep
     if (pendingMainMailSweep) {
         for (acc in eligibleIdle) {
             if (seen.contains(acc.id)) continue
@@ -409,14 +418,6 @@ fun selectNextAccountsForDynamicQueue(
                 seen.add(acc.id)
                 ordered.add(QueuedStartItem(acc, mailSweepOnly = true))
             }
-        }
-    }
-    // 4. Keep-running accounts stay/come back online whenever a slot is free
-    for (acc in eligibleIdle) {
-        if (seen.contains(acc.id)) continue
-        if (acc.keepRunningAfterDaily) {
-            seen.add(acc.id)
-            ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
         }
     }
 
@@ -442,7 +443,8 @@ fun selectBossHkWavePlan(
     proxyGroups: List<ProxyGroup>,
     settings: AppSettings,
     bossWindow: BossHkWindow,
-    vnDate: String
+    vnDate: String,
+    timedOutIds: Set<String> = emptySet()
 ): BossWavePlan {
     val groupsById = proxyGroups.associateBy { it.id }
     val enabled = accounts.filter { it.enabled }
@@ -481,7 +483,13 @@ fun selectBossHkWavePlan(
 
     val pendingIdle = enabled.withIndex()
         .filter { (_, acc) -> !activeIds.contains(acc.id) && !hasClearedSlot(acc) }
-        .sortedWith(compareBy<IndexedValue<AccountRecord>>({ killsToday(it.value) }, { it.index }))
+        .sortedWith(
+            compareBy<IndexedValue<AccountRecord>>(
+                { if (timedOutIds.contains(it.value.id)) 1 else 0 },
+                { killsToday(it.value) },
+                { it.index }
+            )
+        )
         .map { it.value }
 
     val pendingGroupsNeedSlot = pendingIdle.map {

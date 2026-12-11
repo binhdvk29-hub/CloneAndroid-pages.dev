@@ -327,19 +327,47 @@ class LocalDashboardServer(
             sendJson(out, 200, JSONObject().put("ok", true).put("account", acc.toJson(maskPassword = true)))
             return
         }
+        if (method == "GET" && p == "/api/accounts/export") {
+            val text = store.exportAccountsText()
+            val filename = "volam-accounts.txt"
+            if (query.contains("download=1")) {
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                val hdr = (
+                    "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: text/plain; charset=utf-8\r\n" +
+                    "Content-Disposition: attachment; filename=\"$filename\"\r\n" +
+                    "Content-Length: ${bytes.size}\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "Connection: close\r\n\r\n"
+                ).toByteArray(Charsets.UTF_8)
+                out.write(hdr)
+                out.write(bytes)
+                out.flush()
+                return
+            }
+            sendJson(out, 200, JSONObject().apply {
+                put("ok", true)
+                put("filename", filename)
+                put("count", store.listAccounts().size)
+                put("text", text)
+            })
+            return
+        }
         if (method == "POST" && p == "/api/accounts/bulk") {
             val defaults = body.optJSONObject("defaults") ?: JSONObject()
-            val (added, skipped) = store.bulkImportAccounts(
+            val res = store.bulkImportAccounts(
                 text = body.optString("text", ""),
                 defaultRole = defaults.optString("role", "CLONE"),
                 defaultProxyGroupId = defaults.optString("proxyGroupId", "direct"),
-                defaultMainAccountId = defaults.optString("mainAccountId", "")
+                defaultMainAccountId = defaults.optString("mainAccountId", ""),
+                updateExisting = body.optBoolean("updateExisting", false)
             )
             broadcastSse("state", coordinator.getDashboardSnapshot().toString())
             sendJson(out, 200, JSONObject().apply {
                 put("ok", true)
-                put("addedCount", added.size)
-                put("skipped", JSONArray(skipped))
+                put("addedCount", res.added.size)
+                put("updatedCount", res.updated.size)
+                put("skipped", JSONArray(res.skipped))
             })
             return
         }
