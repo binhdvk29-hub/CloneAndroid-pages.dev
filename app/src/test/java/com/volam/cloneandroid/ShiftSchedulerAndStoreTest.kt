@@ -588,5 +588,17 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(preload.contains("window.__pcTrimDom"))
         // Must preserve 1.0x speed delta clamp (<= 155ms)
         assertTrue(preload.contains("Math.min(Math.max(0, elapsed), 155)"))
+        // Dynamic FPS boost in Tower Orbit + canvas spy compatibility
+        assertTrue(preload.contains("__vlmOrbitSpyActive"))
+        assertTrue(preload.contains("Math.min(targetInterval, 40)"))
+        assertTrue(preload.contains("cv.width > 240"))
+        assertFalse(preload.contains("ctx.fillText = noop;"))
+
+        // AutoConfig defaults to FAST and persists TURBO cleanly
+        assertEquals("FAST", AutoConfig().thapOrbitSpeed)
+        store.upsertAccount(JSONObject().put("id", "c1").put("username", "c1").put("role", "CLONE"))
+        store.applyAutoToAllAccounts(JSONObject().put("thapOrbitSpeed", "TURBO"))
+        val reloaded = ConfigStore(dir).apply { load() }
+        assertEquals("TURBO", reloaded.getAccount("c1")!!.autoConfig.thapOrbitSpeed)
     }
 }

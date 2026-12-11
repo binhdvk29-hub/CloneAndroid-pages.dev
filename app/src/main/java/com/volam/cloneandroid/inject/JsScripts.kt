@@ -213,7 +213,8 @@ object JsScripts {
     function scheduleTick() {
       if (loopRunning) return;
       loopRunning = true;
-      setTimeout(flushRaf, targetInterval);
+      var effectiveInterval = window.__vlmOrbitSpyActive ? Math.min(targetInterval, 40) : targetInterval;
+      setTimeout(flushRaf, effectiveInterval);
     }
 
     window.requestAnimationFrame = function (cb) {
@@ -251,18 +252,18 @@ object JsScripts {
             Object.defineProperty(ctx, 'shadowBlur', { configurable: true, get: function () { return 0; }, set: function () {} });
             ctx.imageSmoothingEnabled = false;
             var cv = ctx.canvas;
-            if (cv && (cv.width > 160 || cv.height > 160)) {
+            if (cv && (cv.width > 240 || cv.height > 240)) {
               var noop = function () {};
               ctx.drawImage = noop;
               ctx.putImageData = noop;
               ctx.fillRect = noop;
               ctx.strokeRect = noop;
               ctx.clearRect = noop;
-              ctx.fillText = noop;
-              ctx.strokeText = noop;
+              ctx.fillText = function () { if (window.__vlmOrbitSpyActive) return CanvasRenderingContext2D.prototype.fillText.apply(this, arguments); };
+              ctx.strokeText = function () { if (window.__vlmOrbitSpyActive) return CanvasRenderingContext2D.prototype.strokeText.apply(this, arguments); };
               ctx.fill = noop;
-              ctx.stroke = noop;
-              ctx.arc = noop;
+              ctx.stroke = function () { if (window.__vlmOrbitSpyActive) return CanvasRenderingContext2D.prototype.stroke.apply(this, arguments); };
+              ctx.arc = function () { if (window.__vlmOrbitSpyActive) return CanvasRenderingContext2D.prototype.arc.apply(this, arguments); };
               ctx.createLinearGradient = function () { return { addColorStop: noop }; };
               ctx.createRadialGradient = function () { return { addColorStop: noop }; };
             }

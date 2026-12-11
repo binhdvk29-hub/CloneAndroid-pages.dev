@@ -35,6 +35,7 @@ data class AutoConfig(
     val thapAfterMode: String = "NORMAL",
     val thapNeDon: Boolean = false,
     val thapNeDonStyle: String = "AUTO",
+    val thapOrbitSpeed: String = "FAST",
     val thapMainSkill: String = "",
     val qht: Boolean = false,
     val qhtMua: Boolean = false,
@@ -75,6 +76,7 @@ data class AutoConfig(
         put("thapAfterMode", thapAfterMode)
         put("thapNeDon", thapNeDon)
         put("thapNeDonStyle", thapNeDonStyle)
+        put("thapOrbitSpeed", thapOrbitSpeed)
         put("thapMainSkill", thapMainSkill)
         put("qht", qht)
         put("qhtMua", qhtMua)
@@ -97,6 +99,10 @@ data class AutoConfig(
         } else {
             doiNguyenLieu
         }
+        val mergedOrbitSpeed = if (patch.has("thapOrbitSpeed")) {
+            val s = patch.optString("thapOrbitSpeed", thapOrbitSpeed).uppercase().trim()
+            if (s == "NORMAL" || s == "FAST" || s == "TURBO") s else "FAST"
+        } else thapOrbitSpeed
         return copy(
             on = if (patch.has("on")) patch.optBoolean("on", on) else on,
             theGiaoDich = if (patch.has("theGiaoDich")) patch.optBoolean("theGiaoDich", theGiaoDich) else theGiaoDich,
@@ -122,6 +128,7 @@ data class AutoConfig(
             thapAfterMode = if (patch.has("thapAfterMode")) patch.optString("thapAfterMode", thapAfterMode) else thapAfterMode,
             thapNeDon = if (patch.has("thapNeDon")) patch.optBoolean("thapNeDon", thapNeDon) else thapNeDon,
             thapNeDonStyle = if (patch.has("thapNeDonStyle")) patch.optString("thapNeDonStyle", thapNeDonStyle) else thapNeDonStyle,
+            thapOrbitSpeed = mergedOrbitSpeed,
             thapMainSkill = if (patch.has("thapMainSkill")) patch.optString("thapMainSkill", thapMainSkill) else thapMainSkill,
             qht = if (patch.has("qht")) patch.optBoolean("qht", qht) else qht,
             qhtMua = if (patch.has("qhtMua")) patch.optBoolean("qhtMua", qhtMua) else qhtMua,
