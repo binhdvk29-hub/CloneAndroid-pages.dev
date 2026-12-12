@@ -20,6 +20,31 @@ class GitHubUpdater(
     private val repoGetter: () -> String,
     private val branchGetter: () -> String
 ) {
+    companion object {
+        private val SEMVER_RE = Regex("^v?(\\d+)\\.(\\d+)\\.(\\d+)", RegexOption.IGNORE_CASE)
+
+        fun compareSemver(a: String, b: String): Int? {
+            val mA = SEMVER_RE.find(a.trim()) ?: return null
+            val mB = SEMVER_RE.find(b.trim()) ?: return null
+            for (i in 1..3) {
+                val nA = mA.groupValues[i].toIntOrNull() ?: return null
+                val nB = mB.groupValues[i].toIntOrNull() ?: return null
+                if (nA != nB) return if (nA > nB) 1 else -1
+            }
+            return 0
+        }
+
+        fun evaluateReleaseUpdate(remoteTag: String, currentVer: String, currentTag: String): Boolean {
+            val cleanRemote = remoteTag.trim()
+            if (cleanRemote.isEmpty()) return false
+            if (cleanRemote == currentTag.trim() || cleanRemote.removePrefix("v") == currentVer.trim()) {
+                return false
+            }
+            val cmp = compareSemver(cleanRemote, currentVer) ?: return (cleanRemote != currentTag.trim())
+            return cmp > 0
+        }
+    }
+
     private val metaFile = File(context.filesDir, "js-override/meta.json")
     private val jsOverrideFile = File(context.filesDir, "js-override/autopilot-template.js")
 
@@ -81,13 +106,20 @@ class GitHubUpdater(
     }
 
     fun getStatus(forceRemote: Boolean = false): JSONObject {
+        JsScripts.clearStaleOverrideIfApkUpgraded(context)
         val repo = repoGetter().trim().ifBlank { DEFAULT_GITHUB_REPO }
         val branch = branchGetter().trim().ifBlank { "main" }
         val instMeta = readInstalledMeta()
         val curVer = BuildConfig.VERSION_NAME
-        val curTag = instMeta.optString("releaseTag", "v$curVer")
-        val curSha = instMeta.optString("commitSha", "")
-        val curJsVer = instMeta.optString("jsBuildId", curVer)
+        val savedTag = instMeta.optString("releaseTag", "")
+        val sameApkMeta = instMeta.optInt("apkVersionCode", 0) == BuildConfig.VERSION_CODE
+        val curTag = if (sameApkMeta && savedTag.isNotEmpty() && (compareSemver(savedTag, curVer) ?: -1) >= 0) {
+            savedTag
+        } else {
+            "v$curVer"
+        }
+        val curSha = if (sameApkMeta) instMeta.optString("commitSha", "") else ""
+        val curJsVer = if (sameApkMeta) instMeta.optString("jsBuildId", curVer) else curVer
 
         val now = System.currentTimeMillis()
         if (forceRemote || now - cachedAtMs >= 5 * 60_000L || !cachedRemote.has("githubTargetId")) {
@@ -159,8 +191,7 @@ class GitHubUpdater(
                         }
                     }
                 }
-                val sameTag = tag.isNotEmpty() && (tag == curTag || tag.removePrefix("v") == curVer)
-                if (tag.isNotEmpty() && !sameTag && (apkUrl.isNotEmpty() || jsUrl.isNotEmpty())) {
+                if (evaluateReleaseUpdate(tag, curVer, curTag) && (apkUrl.isNotEmpty() || jsUrl.isNotEmpty())) {
                     val useApk = apkUrl.isNotEmpty()
                     out.put("hasGithubUpdate", true)
                     out.put("githubSource", if (useApk) "apk" else "js_bundle")
@@ -170,6 +201,8 @@ class GitHubUpdater(
                     out.put("githubNotes", rel.optString("name", tag))
                     return out
                 }
+                // Release exists and current version is up-to-date or newer: never fall through to branch commits!
+                return out
             } else if (code != 404) {
                 releaseErr = "GitHub Release HTTP $code"
             }
@@ -263,6 +296,7 @@ class GitHubUpdater(
         JsScripts.invalidateTemplateCache()
 
         val meta = readInstalledMeta()
+        meta.put("apkVersionCode", BuildConfig.VERSION_CODE)
         meta.put("jsBuildId", targetId)
         if (source == "js_bundle") meta.put("releaseTag", targetId)
         cachedRemote.optString("githubCommitSha", "").takeIf { it.isNotEmpty() }?.let { meta.put("commitSha", it) }

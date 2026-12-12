@@ -13,6 +13,7 @@ import com.volam.cloneandroid.core.normalizeSlotId
 import com.volam.cloneandroid.core.selectBossHkWavePlan
 import com.volam.cloneandroid.core.selectNextAccountsForDynamicQueue
 import com.volam.cloneandroid.core.selectTowerSpeedSwapPlan
+import com.volam.cloneandroid.core.GitHubUpdater
 import com.volam.cloneandroid.ui.InspectActivity
 import com.volam.cloneandroid.data.AccountRecord
 import com.volam.cloneandroid.data.AutoConfig
@@ -915,5 +916,22 @@ class ShiftSchedulerAndStoreTest {
         val ldPos = tpl.indexOf("[lienDau, 'lienDau']")
         val dtPos = tpl.indexOf("[daTau, 'daTau']")
         assertTrue(ldPos > 0 && dtPos > ldPos)
+    }
+
+    @Test
+    fun githubUpdater_semverComparisonPreventsFalseAndDowngradeAlerts() {
+        assertEquals(0, GitHubUpdater.compareSemver("v1.2.2", "1.2.2"))
+        assertEquals(-1, GitHubUpdater.compareSemver("v1.2.1", "1.2.2"))
+        assertEquals(1, GitHubUpdater.compareSemver("v1.2.3", "1.2.2"))
+        assertEquals(1, GitHubUpdater.compareSemver("v1.10.0", "1.2.2"))
+        assertEquals(null, GitHubUpdater.compareSemver("v20261211-234944", "1.2.2"))
+
+        // Same version -> no update
+        assertFalse(GitHubUpdater.evaluateReleaseUpdate("v1.2.2", "1.2.2", "v1.2.2"))
+        // Older remote release -> no downgrade alert
+        assertFalse(GitHubUpdater.evaluateReleaseUpdate("v1.2.1", "1.2.2", "v1.2.2"))
+        // Newer remote release -> update available
+        assertTrue(GitHubUpdater.evaluateReleaseUpdate("v1.2.3", "1.2.2", "v1.2.2"))
+        assertTrue(GitHubUpdater.evaluateReleaseUpdate("v1.10.0", "1.2.2", "v1.2.2"))
     }
 }

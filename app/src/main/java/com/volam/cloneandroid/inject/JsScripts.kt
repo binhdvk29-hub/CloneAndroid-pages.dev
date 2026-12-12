@@ -1,6 +1,7 @@
 package com.volam.cloneandroid.inject
 
 import android.content.Context
+import com.volam.cloneandroid.BuildConfig
 import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.TransferConfig
 import org.json.JSONArray
@@ -13,11 +14,48 @@ object JsScripts {
     @Volatile
     private var cachedTemplate: String? = null
 
+    @Volatile
+    private var overrideCheckedForVersion: Int = -1
+
     fun invalidateTemplateCache() {
         cachedTemplate = null
     }
 
+    fun clearStaleOverrideIfApkUpgraded(context: Context) {
+        if (overrideCheckedForVersion == BuildConfig.VERSION_CODE) return
+        synchronized(this) {
+            if (overrideCheckedForVersion == BuildConfig.VERSION_CODE) return
+            val overrideDir = File(context.filesDir, "js-override")
+            val overrideFile = File(overrideDir, "autopilot-template.js")
+            val metaFile = File(overrideDir, "meta.json")
+            val curApkCode = BuildConfig.VERSION_CODE
+            val curVer = BuildConfig.VERSION_NAME
+            var prevApkCode = 0
+            if (metaFile.exists()) {
+                try {
+                    prevApkCode = JSONObject(metaFile.readText(Charsets.UTF_8)).optInt("apkVersionCode", 0)
+                } catch (_: Exception) {}
+            }
+            if (prevApkCode < curApkCode) {
+                if (overrideFile.exists()) {
+                    try { overrideFile.delete() } catch (_: Exception) {}
+                }
+                overrideDir.mkdirs()
+                val resetMeta = JSONObject().apply {
+                    put("apkVersionCode", curApkCode)
+                    put("releaseTag", "v$curVer")
+                    put("jsBuildId", curVer)
+                    put("commitSha", "")
+                }
+                try { metaFile.writeText(resetMeta.toString(2), Charsets.UTF_8) } catch (_: Exception) {}
+                cachedTemplate = null
+            }
+            overrideCheckedForVersion = curApkCode
+        }
+    }
+
     fun getTemplate(context: Context): String {
+        clearStaleOverrideIfApkUpgraded(context)
         val overrideFile = File(context.filesDir, "js-override/autopilot-template.js")
         if (overrideFile.exists() && overrideFile.length() > 10_000L) {
             return overrideFile.readText(Charsets.UTF_8)
