@@ -431,6 +431,37 @@ object JsScripts {
     return { phase: 'LOGGING_IN', action: 'Rời Ủy Thác vào lại game (#utBack)' };
   }
 
+  var h5Bt = document.getElementById('h5bt');
+  if (isVis(h5Bt)) {
+    return { phase: 'MAINTENANCE', action: 'Máy chủ đang bảo trì (#h5bt)' };
+  }
+  var h5Lost = document.getElementById('h5lost');
+  if (isVis(h5Lost)) {
+    var h5Go = document.getElementById('h5lGo');
+    if (isVis(h5Go) && !h5Go.disabled && canClickCooled('h5lGo', 10000)) {
+      realClick(h5Go);
+    }
+    return { phase: 'RETRYING', action: 'Kết nối lại máy chủ H5 (#h5lGo)', loginError: readAuthError() };
+  }
+
+  var svChon = document.getElementById('svChon');
+  var svOk = document.getElementById('svOk');
+  if (isVis(svChon) || isVis(svOk)) {
+    var svScope = svChon || document;
+    var activeSv = svScope.querySelector('[data-sv].on:not(.x)');
+    if (!activeSv) {
+      var firstSv = svScope.querySelector('[data-sv]:not(.x)');
+      if (firstSv && canClickCooled('svPick', 1200)) {
+        realClick(firstSv);
+        await sleep(120);
+      }
+    }
+    if (isVis(svOk) && !svOk.disabled && canClickCooled('svOk', 2500)) {
+      realClick(svOk);
+    }
+    return { phase: 'SERVER_SELECT', action: 'Chọn máy chủ & xác nhận (#svOk)' };
+  }
+
   var retryBtn = pickVis(['ngRetry', 'sfRe']);
   if (retryBtn && !retryBtn.disabled) {
     if (canClickCooled('retry_' + retryBtn.id, 2500)) realClick(retryBtn);
@@ -553,7 +584,7 @@ object JsScripts {
     return { phase: 'LOGGING_IN', action: 'Đang kết nối vào máy chủ...' };
   }
 
-  var anyAuthBlocking = !!pickVis(['ngU', 'ngP', 'ngStart', 'ngIn', 'csel', 'csGo', 'sfRe', 'ngRetry', 'ssHere', 'netGate', 'ngGate', 'utBack']);
+  var anyAuthBlocking = !!pickVis(['ngU', 'ngP', 'ngStart', 'ngIn', 'svChon', 'svOk', 'h5lost', 'h5bt', 'csel', 'csGo', 'sfRe', 'ngRetry', 'ssHere', 'netGate', 'ngGate', 'utBack']);
   var hasHudEl = !!(
     isVis(document.getElementById('hud')) ||
     isVis(document.getElementById('ktcBtn')) ||
