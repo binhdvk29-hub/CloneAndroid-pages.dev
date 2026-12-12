@@ -11,3 +11,4 @@ captures/
 *.ap_
 .DS_Store
 Thumbs.db
+.kotlin/
