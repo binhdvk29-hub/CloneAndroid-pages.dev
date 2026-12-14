@@ -709,6 +709,7 @@ data class WorkerRuntimeState(
     var actionStatus: String = "",
     var telemetry: JSONObject = JSONObject(),
     var heapMb: Double = 0.0,
+    var manualPaused: Boolean = false,
     var startedAt: Long? = null,
     var lastSeenAt: Long? = null,
     var lastTransferAt: Long? = null,

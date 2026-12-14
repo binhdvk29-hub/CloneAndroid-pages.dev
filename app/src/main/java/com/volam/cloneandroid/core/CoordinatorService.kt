@@ -120,6 +120,7 @@ class CoordinatorService : Service() {
     private var bossTimedOutSlotId: String = ""
 
     private val bossTimedOutIds = Collections.synchronizedSet(HashSet<String>())
+    private val manualPausedIds = Collections.synchronizedSet(HashSet<String>())
     private val recordedMissSlotIds = Collections.synchronizedSet(HashSet<String>())
     private var bossStatsDate: String = ""
     private var bossStatsSlotId: String = ""
@@ -286,6 +287,14 @@ class CoordinatorService : Service() {
     private fun getPausedIdsSet(): Set<String> =
         workers.values.filter { it.status == "PAUSED_VISIBLE" }.map { it.accountId }.toSet()
 
+    private fun getManualPausedIdsSet(): Set<String> {
+        val res = synchronized(manualPausedIds) { manualPausedIds.toMutableSet() }
+        for ((id, rt) in workers) {
+            if (rt.manualPaused) res.add(id)
+        }
+        return res
+    }
+
     private fun acquireWakeLocks() {
         try {
             if (wakeLock == null) {
@@ -399,10 +408,20 @@ class CoordinatorService : Service() {
                 for (lostAccId in lostIds) {
                     val rt = workers[lostAccId]
                     if (rt != null && rt.status !in listOf("STOPPED", "PAUSED_VISIBLE")) {
+                        val wasActiveRun = rt.status in listOf("LOGGING_IN", "RUNNING", "STARTING")
                         rt.status = "ERROR"
                         rt.error = "Tiến trình slot $slotIndex đã bị ngắt"
                         rt.slotIndex = 0
                         emitState()
+                        if (wasActiveRun && !rt.manualPaused && !rt.finishingOut && !manualPausedIds.contains(lostAccId)) {
+                            logMsg(lostAccId, "⚠️ Tiến trình :slot$slotIndex ngắt đột ngột -> tự khởi động lại acc sau 1.5s", "warn")
+                            mainHandler.postDelayed({
+                                val cur = workers[lostAccId]
+                                if (cur != null && !cur.manualPaused && !manualPausedIds.contains(lostAccId) && cur.status !in listOf("STOPPED", "PAUSED_VISIBLE")) {
+                                    try { startAccount(lostAccId, bypassStagger = true) } catch (_: Exception) {}
+                                }
+                            }, 1500L)
+                        }
                     }
                 }
             }
@@ -905,6 +924,8 @@ class CoordinatorService : Service() {
     ) {
         val acc = store.getAccount(accountId) ?: throw IllegalArgumentException("Không tìm thấy tài khoản")
         val rt = runtimeFor(accountId)
+        rt.manualPaused = false
+        manualPausedIds.remove(accountId)
         if (rt.status in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING")) return
 
         val settings = store.getSettings()
@@ -1073,9 +1094,13 @@ class CoordinatorService : Service() {
         }
     }
 
-    suspend fun stopAccount(accountId: String, gracefulLogout: Boolean = false, allowUyThac: Boolean = true) {
+    suspend fun stopAccount(accountId: String, gracefulLogout: Boolean = false, allowUyThac: Boolean = true, manualPause: Boolean = false) {
         val acc = store.getAccount(accountId)
         val rt = runtimeFor(accountId)
+        if (manualPause) {
+            rt.manualPaused = true
+            manualPausedIds.add(accountId)
+        }
         flushRunMeter(accountId, rt, getVnClock().vnDate, forcePersist = true)
         rt.launchGen++
         val slotIdx = rt.slotIndex
@@ -1120,6 +1145,7 @@ class CoordinatorService : Service() {
         rt.autoInstalled = false
         rt.heapMb = 0.0
         val stopLog = when {
+            manualPause -> "⏸ [${acc?.username ?: accountId}] Đã dừng thủ công → giữ ngoại tuyến, không tự đăng nhập lại cho tới khi bấm Chạy / Chạy tất cả"
             !gracefulLogout -> "Đã dừng tài khoản"
             uyThacStarted -> "🌙 Đã bật Ủy Thác (Treo máy offline) & tắt tab nhường slot"
             else -> "Đã đăng xuất sạch & tắt tab (đổi ca)"
@@ -1418,6 +1444,10 @@ class CoordinatorService : Service() {
     }
 
     fun startAllWithShiftPlan() {
+        manualPausedIds.clear()
+        for (rt in workers.values) {
+            rt.manualPaused = false
+        }
         schedulerRunning = true
         acquireWakeLocks()
         val settings = store.getSettings()
@@ -1470,6 +1500,7 @@ class CoordinatorService : Service() {
         shiftState[groupId] = nextIdx to System.currentTimeMillis()
         logMsg(null, "🔄 Nhóm \"${gp.groupName}\" chuyển sang Ca ${nextIdx + 1}/${gp.shifts.size}")
         for (acc in nextShift) {
+            if (manualPausedIds.contains(acc.id)) continue
             val st = workers[acc.id]?.status ?: "STOPPED"
             if (st == "STOPPED" || st == "ERROR") {
                 try { startAccount(acc.id) } catch (_: Exception) {}
@@ -1557,9 +1588,10 @@ class CoordinatorService : Service() {
                 bossTimedOutIds.clear()
             }
             var pausedIds = getPausedIdsSet()
+            val manualPausedNow = getManualPausedIdsSet()
             var activeNonPaused = getRunningAccountsList().filter { !pausedIds.contains(it.id) }
             val timedOutCopy = synchronized(bossTimedOutIds) { bossTimedOutIds.toSet() }
-            var wavePlan = selectBossHkWavePlan(accounts, activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutCopy)
+            var wavePlan = selectBossHkWavePlan(accounts, activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutCopy, manualPausedNow)
 
             if (wavePlan.totalEnabled > 0 && wavePlan.pendingCount == 0) {
                 completedBossSlotId = bossWin.slotId
@@ -1613,7 +1645,7 @@ class CoordinatorService : Service() {
                 pausedIds = getPausedIdsSet()
                 activeNonPaused = getRunningAccountsList().filter { !pausedIds.contains(it.id) }
                 val timedOutNext = synchronized(bossTimedOutIds) { bossTimedOutIds.toSet() }
-                wavePlan = selectBossHkWavePlan(store.listAccounts(), activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutNext)
+                wavePlan = selectBossHkWavePlan(store.listAccounts(), activeNonPaused, pausedIds, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutNext, getManualPausedIdsSet())
                 for (acc in wavePlan.toStart) {
                     try {
                         startAccount(acc.id, maxTabsOverride = wavePlan.globalBossCap)
@@ -1883,6 +1915,7 @@ class CoordinatorService : Service() {
             accounts = store.listAccounts(),
             runningIds = runningIdsNow,
             pausedIds = pausedIdsNow,
+            manualPausedIds = getManualPausedIdsSet(),
             proxyGroups = proxyGroups,
             settings = settings,
             vnDate = vnClock.vnDate,
@@ -2045,6 +2078,7 @@ class CoordinatorService : Service() {
             val hasAff = rt.telemetry.has("knbAffordable") && !rt.telemetry.isNull("knbAffordable")
             val bottleneck = when {
                 acc.keepRunningAfterDaily -> "📌 Ghim giữ chạy (không phân tốp)"
+                rt.manualPaused && rt.status == "STOPPED" -> "⏸ Đã dừng thủ công (chờ Chạy tất cả)"
                 tgdState == "WAIT_NOON" -> "⏳ Chờ mốc 12:00 mua Thẻ GD"
                 tgdState == "HOLD_NEXT_CYCLE" -> "🛡️ Giữ KNB sau 12h sang lượt mới"
                 tgdState == "WAIT_KNBK" -> "⚠️ Thiếu 200 KNB khóa mua Thẻ GD"
@@ -2065,6 +2099,7 @@ class CoordinatorService : Service() {
                 put("status", rt.status)
                 put("phase", rt.phase)
                 put("error", rt.error)
+                put("manualPaused", rt.manualPaused)
                 put("slotIndex", rt.slotIndex)
                 put("charName", rt.charName.ifBlank { acc.charName })
                 put("sectShort", rt.sectShort.ifBlank { acc.sectShort })
@@ -2128,7 +2163,7 @@ class CoordinatorService : Service() {
         val paused = getPausedIdsSet()
         val nonPausedRunning = getRunningAccountsList().filter { !paused.contains(it.id) }
         val timedOutSnap = synchronized(bossTimedOutIds) { bossTimedOutIds.toSet() }
-        val bossPlan = selectBossHkWavePlan(accounts, nonPausedRunning, paused, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutSnap)
+        val bossPlan = selectBossHkWavePlan(accounts, nonPausedRunning, paused, proxyGroups, settings, bossWin, vnClock.vnDate, timedOutSnap, getManualPausedIdsSet())
         val totalKillsToday = enabledAccounts.sumOf {
             if (it.dailyProgress.bossHkKillsDate == vnClock.vnDate) it.dailyProgress.bossHkKillsToday else 0
         }
@@ -2179,6 +2214,7 @@ class CoordinatorService : Service() {
             accounts = accounts,
             runningIds = activeRunIds,
             pausedIds = paused,
+            manualPausedIds = getManualPausedIdsSet(),
             timedOutIds = timedOutSnap,
             proxyGroups = proxyGroups,
             settings = settings,

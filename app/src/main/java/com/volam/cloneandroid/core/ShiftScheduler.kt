@@ -687,7 +687,8 @@ fun selectNextAccountsForDynamicQueue(
     pendingMainMailSweep: Boolean = false,
     towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
     nowMs: Long = System.currentTimeMillis(),
-    ignoreGroupCap: Boolean = false
+    ignoreGroupCap: Boolean = false,
+    manualPausedIds: Set<String> = emptySet()
 ): DynamicQueuePlan {
     val globalMaxPerIp = settings.maxAccountsPerIp.coerceIn(1, MAX_ACCOUNTS_PER_IP)
     val globalCap = if (settings.maxConcurrentTabs > 0) settings.maxConcurrentTabs else Int.MAX_VALUE
@@ -703,12 +704,12 @@ fun selectNextAccountsForDynamicQueue(
         onlineByGroup[pid] = (onlineByGroup[pid] ?: 0) + 1
     }
 
-    val remainingTodayCount = accounts.count { accountNeedsPhase1Daily(it, vnDate) }
+    val remainingTodayCount = accounts.count { !manualPausedIds.contains(it.id) && accountNeedsPhase1Daily(it, vnDate) }
     val evalInfo = computeTowerSpeedEvaluation(accounts, vnDate, nowMs)
     val inTowerPhase = remainingTodayCount == 0
     val vnClock = getVnClock(nowMs)
     val eligibleIdle = accounts.filter {
-        if (!it.enabled || activeIds.contains(it.id)) return@filter false
+        if (!it.enabled || activeIds.contains(it.id) || manualPausedIds.contains(it.id)) return@filter false
         val defUntil = it.dailyProgress.tgdDeferredUntilMs
         if (!it.keepRunningAfterDaily && defUntil > nowMs) return@filter false
         true
@@ -914,10 +915,11 @@ fun selectBossHkWavePlan(
     settings: AppSettings,
     bossWindow: BossHkWindow,
     vnDate: String,
-    timedOutIds: Set<String> = emptySet()
+    timedOutIds: Set<String> = emptySet(),
+    manualPausedIds: Set<String> = emptySet()
 ): BossWavePlan {
     val groupsById = proxyGroups.associateBy { it.id }
-    val enabled = accounts.filter { it.enabled }
+    val enabled = accounts.filter { it.enabled && !manualPausedIds.contains(it.id) }
     val activeGroupsCount = enabled.map { if (groupsById.containsKey(it.proxyGroupId)) it.proxyGroupId else "direct" }.toSet().size
 
     val effectiveMode = when (settings.bossHkMode) {
@@ -1027,7 +1029,8 @@ fun computeQueueOrderPreviewJson(
     vnDate: String,
     pendingMainMailSweep: Boolean = false,
     towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
-    nowMs: Long = System.currentTimeMillis()
+    nowMs: Long = System.currentTimeMillis(),
+    manualPausedIds: Set<String> = emptySet()
 ): JSONObject {
     val towerEval = computeTowerSpeedEvaluation(accounts, vnDate, nowMs)
     val bossEval = computeBossSpeedEvaluation(accounts)
@@ -1035,6 +1038,7 @@ fun computeQueueOrderPreviewJson(
         accounts = accounts,
         runningIds = runningIds,
         pausedIds = pausedIds,
+        manualPausedIds = manualPausedIds,
         proxyGroups = proxyGroups,
         settings = settings.copy(maxConcurrentTabs = 0),
         vnDate = vnDate,
@@ -1070,6 +1074,7 @@ fun computeQueueOrderPreviewJson(
         accounts = accounts,
         runningAccounts = runningAccs,
         pausedIds = pausedIds,
+        manualPausedIds = manualPausedIds,
         proxyGroups = proxyGroups,
         settings = settings,
         bossWindow = bossWindow,

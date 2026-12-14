@@ -456,7 +456,7 @@ class LocalDashboardServer(
                 val id = URLDecoder.decode(m.groupValues[1], "UTF-8")
                 when (m.groupValues[2]) {
                     "start" -> coordinator.startAccount(id, bypassStagger = true)
-                    "stop" -> runBlocking { coordinator.stopAccount(id, gracefulLogout = false) }
+                    "stop" -> runBlocking { coordinator.stopAccount(id, gracefulLogout = false, manualPause = true) }
                     "visible" -> runBlocking { coordinator.openVisibleInspector(id) }
                     "transfer" -> {
                         val trRes = runBlocking { coordinator.runTransferForAccount(id, manual = true) }

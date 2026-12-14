@@ -1154,5 +1154,36 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(tpl.contains("bossTuanAction"))
         assertTrue(tpl.contains("wb.claim"))
         assertTrue(tpl.contains("wbSummary"))
+
+        // Tower fast recovery + lag reload + manualPausedIds verification
+        assertTrue(tpl.contains("ratios.hp >= 0.35 && ratios.mp >= 0.25"))
+        assertTrue(tpl.contains("probeTowerInQuestTab(true)"))
+        assertTrue(tpl.contains("A.cool.tower_soft_limit = now + 20000"))
+        assertTrue(tpl.contains("towerH5LagFreeze"))
+        assertTrue(tpl.contains("Vào Leo Tháp"))
+
+        val dynManual = selectNextAccountsForDynamicQueue(
+            accounts = listOf(bossSlow, bossFast),
+            runningIds = emptySet(),
+            pausedIds = emptySet(),
+            proxyGroups = groups,
+            settings = reloaded.getSettings(),
+            vnDate = vnDate,
+            manualPausedIds = setOf("bs")
+        )
+        assertEquals(listOf("bf"), dynManual.toStart.map { it.account.id })
+
+        val bossManual = selectBossHkWavePlan(
+            accounts = listOf(bossSlow, bossFast),
+            runningAccounts = emptyList(),
+            pausedIds = emptySet(),
+            proxyGroups = groups,
+            settings = reloaded.getSettings(),
+            bossWindow = com.volam.cloneandroid.core.BossHkWindow(true, "FIGHT", 720, "${vnDate}_720"),
+            vnDate = vnDate,
+            manualPausedIds = setOf("bs")
+        )
+        assertEquals(listOf("bf"), bossManual.toStart.map { it.id })
+        assertEquals(1, bossManual.totalEnabled)
     }
 }

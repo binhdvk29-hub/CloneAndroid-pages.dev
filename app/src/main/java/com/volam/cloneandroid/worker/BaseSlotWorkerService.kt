@@ -78,6 +78,9 @@ open class BaseSlotWorkerService : Service() {
         var lastReloadAt: Long = 0L
         var lastSnapshotAt: Long = 0L
         var loadingSince: Long = 0L
+        var retryingSince: Long = 0L
+        var evalFailStreak: Int = 0
+        var lastTelemetryAt: Long = 0L
         var lastStuckReloadAt: Long = 0L
         var isActive: Boolean = false
         var pollBusy: Boolean = false
@@ -95,9 +98,22 @@ open class BaseSlotWorkerService : Service() {
         fun webStorage(): WebStorage = profile?.webStorage ?: WebStorage.getInstance()
     }
 
+    private fun sendBridgeLog(session: AccountSession, msg: String) {
+        try {
+            val payload = JSONObject().put("type", "gameLog").put("data", msg).toString()
+            sendEvent(SlotProtocol.EVT_BRIDGE_MSG, Bundle().apply {
+                putString(SlotProtocol.KEY_ACCOUNT_ID, session.accountId)
+                putString(SlotProtocol.KEY_PAYLOAD, payload)
+            })
+        } catch (_: Throwable) {}
+    }
+
     private inner class AndroidHostBridge(private val session: AccountSession) {
         @JavascriptInterface
         fun emit(payloadJson: String) {
+            if (payloadJson.contains("\"telemetry\"") || payloadJson.contains("\"gameLog\"")) {
+                session.lastTelemetryAt = System.currentTimeMillis()
+            }
             mainHandler.post {
                 if (!session.isActive) return@post
                 sendEvent(SlotProtocol.EVT_BRIDGE_MSG, Bundle().apply {
@@ -232,6 +248,9 @@ open class BaseSlotWorkerService : Service() {
         sess.lastReloadAt = System.currentTimeMillis()
         sess.lastSnapshotAt = System.currentTimeMillis()
         sess.loadingSince = System.currentTimeMillis()
+        sess.retryingSince = 0L
+        sess.evalFailStreak = 0
+        sess.lastTelemetryAt = 0L
         sess.lastStuckReloadAt = 0L
 
         applyProxyAndLaunch(sess, targetProxyUrl)
@@ -437,7 +456,21 @@ open class BaseSlotWorkerService : Service() {
         evalAsyncJs(sess, probeScript, 8000L) { wrap ->
             try {
                 if (!sess.isActive) return@evalAsyncJs
-                val probe = wrap?.optJSONObject("result") ?: return@evalAsyncJs
+                val nowErr = System.currentTimeMillis()
+                val probe = wrap?.optJSONObject("result")
+                if (probe == null) {
+                    sess.evalFailStreak++
+                    if (sess.evalFailStreak >= 2 && nowErr - sess.lastStuckReloadAt >= 25_000L) {
+                        sess.lastStuckReloadAt = nowErr
+                        sess.evalFailStreak = 0
+                        sess.autoInstalled = false
+                        sendBridgeLog(sess, "🔄 [${sess.username}] WebView lag/treo JS -> tự tải lại cửa sổ acc để khôi phục!")
+                        wv.clearCache(false)
+                        wv.reload()
+                    }
+                    return@evalAsyncJs
+                }
+                sess.evalFailStreak = 0
                 val phase = probe.optString("phase", "")
                 val action = probe.optString("action", "")
                 val loginErr = probe.optString("loginError", "")
@@ -453,6 +486,25 @@ open class BaseSlotWorkerService : Service() {
                     sess.currentStatus = "RUNNING"
                     sess.currentPhase = "IN_GAME"
                     sess.loadingSince = 0L
+                    sess.retryingSince = 0L
+                    if (sess.lastTelemetryAt == 0L) sess.lastTelemetryAt = now
+
+                    val wantsTower = sess.autoConfig.thapNeDon || (sess.autoConfig.afterDailyEnabled && sess.autoConfig.thap && !sess.autoConfig.afterDailyFarm)
+                    if (wantsTower && sess.lastTelemetryAt > 0L &&
+                        now - sess.lastTelemetryAt >= 40_000L &&
+                        now - sess.lastStuckReloadAt >= 40_000L
+                    ) {
+                        sess.lastStuckReloadAt = now
+                        sess.lastTelemetryAt = now
+                        sess.lastReloadAt = now
+                        sess.autoInstalled = false
+                        sendBridgeLog(sess, "🔄 [${sess.username}] Phát hiện lag/treo khi Leo Tháp (>40s không phản hồi) -> tự tải lại cửa sổ acc!")
+                        evalAsyncJs(sess, "window.__pcQueryGame ? window.__pcQueryGame('luu', null, 3000) : null", 3500L) {
+                            wv.clearCache(false)
+                            wv.reload()
+                        }
+                        return@evalAsyncJs
+                    }
 
                     val verOk = autoState != null && autoState != JSONObject.NULL
                     if (!sess.autoInstalled || !verOk) {
@@ -483,15 +535,28 @@ open class BaseSlotWorkerService : Service() {
                     }
                     sess.currentPhase = phase.ifBlank { sess.currentPhase }
                     if (phase == "LOADING") {
+                        sess.retryingSince = 0L
                         if (sess.loadingSince == 0L) sess.loadingSince = now
-                        if (now - sess.loadingSince >= 45_000L && now - sess.lastStuckReloadAt >= 45_000L) {
+                        if (now - sess.loadingSince >= 30_000L && now - sess.lastStuckReloadAt >= 30_000L) {
                             sess.lastStuckReloadAt = now
                             sess.loadingSince = now
                             sess.autoInstalled = false
+                            sendBridgeLog(sess, "🔄 [${sess.username}] Tab kẹt LOADING > 30s -> tự tải lại cửa sổ acc")
+                            wv.reload()
+                        }
+                    } else if (phase == "RETRYING") {
+                        sess.loadingSince = 0L
+                        if (sess.retryingSince == 0L) sess.retryingSince = now
+                        if (now - sess.retryingSince >= 20_000L && now - sess.lastStuckReloadAt >= 30_000L) {
+                            sess.lastStuckReloadAt = now
+                            sess.retryingSince = now
+                            sess.autoInstalled = false
+                            sendBridgeLog(sess, "🔌 [${sess.username}] Mất kết nối máy chủ (#h5lost / #sfRe > 20s) -> tự tải lại cửa sổ acc")
                             wv.reload()
                         }
                     } else {
                         sess.loadingSince = 0L
+                        sess.retryingSince = 0L
                     }
                 }
 
