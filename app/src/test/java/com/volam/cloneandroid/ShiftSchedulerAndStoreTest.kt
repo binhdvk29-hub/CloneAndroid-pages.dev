@@ -1144,5 +1144,15 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(uiJs.contains("vlm_audit_box_h_v1"))
         assertTrue(uiJs.contains("toggle-audit-expand"))
         assertTrue(tpl.contains("evaluateSmartTgdPolicy"))
+
+        // Boss Tuần (wb) verification
+        assertFalse(acc.autoConfig.wb)
+        val wbAcc = store.upsertAccount(JSONObject().put("id", acc.id).put("autoConfig", JSONObject().put("wb", true)))
+        assertTrue(wbAcc.autoConfig.wb)
+        assertTrue(wbAcc.autoConfig.toJson().optBoolean("wb", false))
+        assertTrue(uiJs.contains("aWb"))
+        assertTrue(tpl.contains("bossTuanAction"))
+        assertTrue(tpl.contains("wb.claim"))
+        assertTrue(tpl.contains("wbSummary"))
     }
 }

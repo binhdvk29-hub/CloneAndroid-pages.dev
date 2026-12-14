@@ -29,6 +29,7 @@ data class AutoConfig(
     val tt2: Boolean = true,
     val tt2Mua: Boolean = false,
     val pb: Boolean = true,
+    val wb: Boolean = false,
     val afterDailyEnabled: Boolean = true,
     val afterDailyFarm: Boolean = true,
     val farmMap: String = "Mạc Bắc Thảo Nguyên",
@@ -78,6 +79,7 @@ data class AutoConfig(
         put("tt2", tt2)
         put("tt2Mua", tt2Mua)
         put("pb", pb)
+        put("wb", wb)
         put("afterDailyEnabled", afterDailyEnabled)
         put("afterDailyFarm", afterDailyFarm)
         put("farmMap", farmMap)
@@ -148,6 +150,7 @@ data class AutoConfig(
             tt2 = if (patch.has("tt2")) patch.optBoolean("tt2", tt2) else tt2,
             tt2Mua = if (patch.has("tt2Mua")) patch.optBoolean("tt2Mua", tt2Mua) else tt2Mua,
             pb = if (patch.has("pb")) patch.optBoolean("pb", pb) else pb,
+            wb = if (patch.has("wb")) patch.optBoolean("wb", wb) else wb,
             afterDailyEnabled = if (patch.has("afterDailyEnabled")) patch.optBoolean("afterDailyEnabled", afterDailyEnabled) else afterDailyEnabled,
             afterDailyFarm = if (patch.has("afterDailyFarm")) patch.optBoolean("afterDailyFarm", afterDailyFarm) else afterDailyFarm,
             farmMap = if (patch.has("farmMap")) patch.optString("farmMap", farmMap) else farmMap,
@@ -194,6 +197,7 @@ data class AutoConfig(
             dt = true,
             ldtMua = true,
             pb = true,
+            wb = false,
             knbMua = 1000,
             knbGiu = 0,
             k2k = 0,
