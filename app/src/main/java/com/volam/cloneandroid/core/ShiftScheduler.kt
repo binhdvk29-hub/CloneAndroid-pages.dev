@@ -6,6 +6,7 @@ import com.volam.cloneandroid.data.MAX_ACCOUNTS_PER_IP
 import com.volam.cloneandroid.data.ProxyGroup
 import com.volam.cloneandroid.data.WorkerRuntimeState
 import com.volam.cloneandroid.data.normNoAccent
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
 import java.util.TimeZone
@@ -112,6 +113,76 @@ data class TowerSpeedEvaluation(
     val byAccountId: Map<String, TowerSpeedEvalEntry>
 )
 
+data class BossSpeedEvalEntry(
+    val avgSec: Int,
+    val rank: Int,
+    val totalRanked: Int,
+    val tier: String,
+    val label: String
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("avgSec", avgSec)
+        put("rank", rank)
+        put("totalRanked", totalRanked)
+        put("tier", tier)
+        put("label", label)
+    }
+}
+
+data class BossSpeedEvaluation(
+    val evalReady: Boolean,
+    val measuredCount: Int,
+    val byAccountId: Map<String, BossSpeedEvalEntry>
+)
+
+fun computeBossSpeedEvaluation(accounts: List<AccountRecord>): BossSpeedEvaluation {
+    val enabled = accounts.filter { it.enabled }
+    val ranked = mutableListOf<Pair<AccountRecord, Int>>()
+    for (acc in enabled) {
+        if (acc.keepRunningAfterDaily) continue
+        val avg = acc.dailyProgress.bossAvgSec.coerceAtLeast(0)
+        if (avg > 0) ranked.add(acc to avg)
+    }
+    ranked.sortBy { it.second }
+    val totalRanked = ranked.size
+    val byId = LinkedHashMap<String, BossSpeedEvalEntry>()
+    val fastCut = if (totalRanked <= 2) 1 else maxOf(1, kotlin.math.round(totalRanked / 3.0).toInt())
+    val slowCut = if (totalRanked <= 1) 0 else if (totalRanked == 2) 1 else maxOf(1, kotlin.math.round(totalRanked / 3.0).toInt())
+
+    for (acc in enabled) {
+        if (acc.keepRunningAfterDaily) {
+            byId[acc.id] = BossSpeedEvalEntry(
+                avgSec = acc.dailyProgress.bossAvgSec.coerceAtLeast(0),
+                rank = 0,
+                totalRanked = totalRanked,
+                tier = "PINNED",
+                label = "📌 Ghim (Không phân tốp)"
+            )
+        }
+    }
+    for (i in ranked.indices) {
+        val (acc, avgSec) = ranked[i]
+        val rank = i + 1
+        val tier: String
+        val prefix: String
+        if (rank <= fastCut) {
+            tier = "FAST"; prefix = "🚀 Nhanh"
+        } else if (slowCut > 0 && rank > totalRanked - slowCut) {
+            tier = "SLOW"; prefix = "🐢 Chậm"
+        } else {
+            tier = "MEDIUM"; prefix = "⚡ TB"
+        }
+        byId[acc.id] = BossSpeedEvalEntry(
+            avgSec = avgSec,
+            rank = rank,
+            totalRanked = totalRanked,
+            tier = tier,
+            label = "$prefix #$rank (~${avgSec}s)"
+        )
+    }
+    return BossSpeedEvaluation(evalReady = totalRanked > 0, measuredCount = totalRanked, byAccountId = byId)
+}
+
 fun computeTowerSpeedEvaluation(
     accounts: List<AccountRecord>,
     vnDate: String,
@@ -119,7 +190,6 @@ fun computeTowerSpeedEvaluation(
 ): TowerSpeedEvaluation {
     val towerAccounts = accounts.filter { it.enabled && accountWantsTower(it) }
     var earliestMeasureAt = 0L
-    var hasPriorDay = false
     val ranked = mutableListOf<Pair<AccountRecord, Double>>()
 
     for (acc in towerAccounts) {
@@ -129,66 +199,50 @@ fun computeTowerSpeedEvaluation(
         if (firstAt > 0L && (earliestMeasureAt == 0L || firstAt < earliestMeasureAt)) {
             earliestMeasureAt = firstAt
         }
-        if (vnDate.isNotEmpty() && dp.towerSpeedDate.isNotEmpty() && dp.towerSpeedDate < vnDate && fpm > 0.0) {
-            hasPriorDay = true
-        }
+        if (acc.keepRunningAfterDaily) continue
         if (fpm > 0.0) {
             ranked.add(acc to fpm)
         }
     }
 
-    val evalReady = hasPriorDay || (earliestMeasureAt > 0L && (nowMs - earliestMeasureAt) >= TOWER_EVAL_MIN_AGE_MS)
-    val hoursUntilReady = if (evalReady) {
-        0
-    } else if (earliestMeasureAt > 0L) {
-        maxOf(1, kotlin.math.ceil((TOWER_EVAL_MIN_AGE_MS - (nowMs - earliestMeasureAt)) / 3_600_000.0).toInt())
-    } else {
-        24
-    }
-
+    val evalReady = ranked.isNotEmpty()
     ranked.sortByDescending { it.second }
     val totalRanked = ranked.size
     val byId = LinkedHashMap<String, TowerSpeedEvalEntry>()
-    val cut = if (totalRanked >= 3) maxOf(1, kotlin.math.round(totalRanked / 3.0).toInt()) else 1
+    val fastCut = if (totalRanked <= 2) 1 else maxOf(1, kotlin.math.round(totalRanked / 3.0).toInt())
+    val slowCut = if (totalRanked <= 1) 0 else if (totalRanked == 2) 1 else maxOf(1, kotlin.math.round(totalRanked / 3.0).toInt())
+
+    for (acc in towerAccounts) {
+        if (acc.keepRunningAfterDaily) {
+            byId[acc.id] = TowerSpeedEvalEntry(
+                fpm = acc.dailyProgress.towerSpeedFpm.coerceAtLeast(0.0),
+                rank = 0,
+                totalRanked = totalRanked,
+                tier = "PINNED",
+                label = "📌 Ghim (Không phân tốp)"
+            )
+        }
+    }
 
     for (i in ranked.indices) {
         val (acc, fpm) = ranked[i]
         val rank = i + 1
         val tier: String
-        val label: String
-        if (!evalReady) {
-            tier = "MEASURING"
-            label = "📊 Đang đo (${fpm}t/p)"
-        } else if (totalRanked == 1) {
-            tier = "FAST"
-            label = "🚀 Nhanh #1 (${fpm}t/p)"
-        } else if (totalRanked == 2) {
-            if (rank == 1) {
-                tier = "FAST"
-                label = "🚀 Nhanh #1 (${fpm}t/p)"
-            } else {
-                tier = "SLOW"
-                label = "🐢 Chậm #2 (${fpm}t/p)"
-            }
+        val prefix: String
+        if (rank <= fastCut) {
+            tier = "FAST"; prefix = "🚀 Nhanh"
+        } else if (slowCut > 0 && rank > totalRanked - slowCut) {
+            tier = "SLOW"; prefix = "🐢 Chậm"
         } else {
-            if (rank <= cut) {
-                tier = "FAST"
-                label = "🚀 Nhanh #$rank (${fpm}t/p)"
-            } else if (rank > totalRanked - cut) {
-                tier = "SLOW"
-                label = "🐢 Chậm #$rank (${fpm}t/p)"
-            } else {
-                tier = "MEDIUM"
-                label = "⚡ TB #$rank (${fpm}t/p)"
-            }
+            tier = "MEDIUM"; prefix = "⚡ TB"
         }
-        byId[acc.id] = TowerSpeedEvalEntry(fpm = fpm, rank = rank, totalRanked = totalRanked, tier = tier, label = label)
+        byId[acc.id] = TowerSpeedEvalEntry(fpm = fpm, rank = rank, totalRanked = totalRanked, tier = tier, label = "$prefix #$rank (${fpm}t/p)")
     }
 
     return TowerSpeedEvaluation(
         evalReady = evalReady,
         earliestMeasureAt = earliestMeasureAt,
-        hoursUntilReady = hoursUntilReady,
+        hoursUntilReady = 0,
         measuredCount = totalRanked,
         byAccountId = byId
     )
@@ -223,6 +277,7 @@ data class BossWavePlan(
     val doneCount: Int,
     val pendingCount: Int,
     val totalEnabled: Int,
+    val pendingQueueIds: List<String> = emptyList(),
     val toStop: List<AccountRecord>,
     val toStart: List<AccountRecord>
 )
@@ -497,10 +552,14 @@ fun evaluateAccountFarmDone(
     } else {
         settledForAffordable && tel.has("goldNow") && !tel.isNull("goldNow") && tel.optLong("goldNow", Long.MAX_VALUE) < 10_000L
     }
+    val smartTgdState = tel.optString("smartTgdState", "")
+    val tgdHeldNextCycle = ac.theGiaoDich && smartTgdState == "HOLD_NEXT_CYCLE"
+    val tgdWaitNoon = ac.theGiaoDich && smartTgdState == "WAIT_NOON"
     val knbOk = if (knbServerConfirmed) {
         onlyTower ||
             knbCap == 0 ||
             lowLevel ||
+            tgdHeldNextCycle ||
             tel.optInt("knbDone", 0) >= knbCap ||
             knbRemZero ||
             (hasAffordableField && tel.optInt("knbAffordable", 0) <= 0)
@@ -508,6 +567,7 @@ fun evaluateAccountFarmDone(
         onlyTower ||
             knbCap == 0 ||
             lowLevel ||
+            tgdHeldNextCycle ||
             tel.optBoolean("knbFlagDone", false) ||
             tel.optInt("knbDone", 0) >= knbCap ||
             knbRemZero ||
@@ -540,6 +600,10 @@ fun evaluateAccountFarmDone(
     val phase1Done = dtOk && pbOk && knbOk && dhbExchangedOk && dhbOpenedOk && ldOk && tbkOk && stOk && quaOk && khanOk
     val effectiveNeedTower = needsTower && !deferTower
     val towerOk = !effectiveNeedTower || towerDonePersisted || tel.optBoolean("towerDone", false)
+
+    if (tgdWaitNoon && dtOk && pbOk && dhbExchangedOk && ldOk && tbkOk && stOk && quaOk && khanOk) {
+        return FarmDoneEval(done = true, phase1Done = false, reason = "DEFER_TGD_12H", waitingFor = listOf("Chờ TGD 12:00"))
+    }
 
     val tbkRemMin = tel.optInt("tbkRemMin", 0)
     val stLb = tel.optInt("stLb", 0)
@@ -622,7 +686,8 @@ fun selectNextAccountsForDynamicQueue(
     vnDate: String,
     pendingMainMailSweep: Boolean = false,
     towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
-    nowMs: Long = System.currentTimeMillis()
+    nowMs: Long = System.currentTimeMillis(),
+    ignoreGroupCap: Boolean = false
 ): DynamicQueuePlan {
     val globalMaxPerIp = settings.maxAccountsPerIp.coerceIn(1, MAX_ACCOUNTS_PER_IP)
     val globalCap = if (settings.maxConcurrentTabs > 0) settings.maxConcurrentTabs else Int.MAX_VALUE
@@ -641,7 +706,13 @@ fun selectNextAccountsForDynamicQueue(
     val remainingTodayCount = accounts.count { accountNeedsPhase1Daily(it, vnDate) }
     val evalInfo = computeTowerSpeedEvaluation(accounts, vnDate, nowMs)
     val inTowerPhase = remainingTodayCount == 0
-    val eligibleIdle = accounts.filter { it.enabled && !activeIds.contains(it.id) }
+    val vnClock = getVnClock(nowMs)
+    val eligibleIdle = accounts.filter {
+        if (!it.enabled || activeIds.contains(it.id)) return@filter false
+        val defUntil = it.dailyProgress.tgdDeferredUntilMs
+        if (!it.keepRunningAfterDaily && defUntil > nowMs) return@filter false
+        true
+    }
     val seen = HashSet<String>()
     val ordered = mutableListOf<QueuedStartItem>()
 
@@ -661,12 +732,20 @@ fun selectNextAccountsForDynamicQueue(
         }
     }
     // 3. Phase 1: Any enabled account not yet farmDone today (excluding Only-Tower)
-    for (acc in eligibleIdle) {
-        if (seen.contains(acc.id)) continue
-        if (accountNeedsPhase1Daily(acc, vnDate)) {
-            seen.add(acc.id)
-            ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
-        }
+    // Trước 12:00 trưa: ưu tiên acc đang có Thẻ GD còn hạn của hôm trước chạy trước
+    val phase1Pool = eligibleIdle.withIndex()
+        .filter { (_, acc) -> !seen.contains(acc.id) && accountNeedsPhase1Daily(acc, vnDate) }
+    val sortedPhase1 = if (vnClock.curMin < 720) {
+        phase1Pool.sortedWith(
+            compareBy<IndexedValue<AccountRecord>>(
+                { if (it.value.dailyProgress.tgdUntilMs > nowMs + 120_000L) 0 else 1 },
+                { it.index }
+            )
+        )
+    } else phase1Pool
+    for (item in sortedPhase1) {
+        seen.add(item.value.id)
+        ordered.add(QueuedStartItem(item.value, mailSweepOnly = false))
     }
     // 4. Pending MAIN mail sweep
     if (pendingMainMailSweep) {
@@ -712,7 +791,7 @@ fun selectNextAccountsForDynamicQueue(
         val pid = if (groupsById.containsKey(item.account.proxyGroupId)) item.account.proxyGroupId else "direct"
         val groupCap = (groupsById[pid]?.maxOnline ?: globalMaxPerIp).coerceAtMost(globalMaxPerIp).coerceIn(1, MAX_ACCOUNTS_PER_IP)
         val cur = onlineByGroup[pid] ?: 0
-        if (cur >= groupCap) continue
+        if (!ignoreGroupCap && cur >= groupCap) continue
         toStart.add(item)
         totalOnline++
         onlineByGroup[pid] = cur + 1
@@ -874,13 +953,21 @@ fun selectBossHkWavePlan(
 
     val pendingIdle = enabled.withIndex()
         .filter { (_, acc) -> !activeIds.contains(acc.id) && !hasClearedSlot(acc) }
-        .sortedWith(
-            compareBy<IndexedValue<AccountRecord>>(
-                { if (timedOutIds.contains(it.value.id)) 1 else 0 },
-                { killsToday(it.value) },
-                { it.index }
-            )
-        )
+        .sortedWith { a, b ->
+            val tDiff = (if (timedOutIds.contains(a.value.id)) 1 else 0) - (if (timedOutIds.contains(b.value.id)) 1 else 0)
+            if (tDiff != 0) return@sortedWith tDiff
+            val kDiff = killsToday(a.value) - killsToday(b.value)
+            if (kDiff != 0) return@sortedWith kDiff
+            val pinA = if (a.value.keepRunningAfterDaily) 0 else 1
+            val pinB = if (b.value.keepRunningAfterDaily) 0 else 1
+            if (pinA != pinB) return@sortedWith pinA - pinB
+            if (!a.value.keepRunningAfterDaily && !b.value.keepRunningAfterDaily) {
+                val sA = a.value.dailyProgress.bossAvgSec.coerceAtLeast(0)
+                val sB = b.value.dailyProgress.bossAvgSec.coerceAtLeast(0)
+                if (sA != sB) return@sortedWith sA - sB
+            }
+            a.index - b.index
+        }
         .map { it.value }
 
     val pendingGroupsNeedSlot = pendingIdle.map {
@@ -923,7 +1010,89 @@ fun selectBossHkWavePlan(
         doneCount = doneCount,
         pendingCount = pendingCount,
         totalEnabled = enabled.size,
+        pendingQueueIds = pendingIdle.map { it.id },
         toStop = toStop,
         toStart = toStart
     )
+}
+
+fun computeQueueOrderPreviewJson(
+    accounts: List<AccountRecord>,
+    runningIds: Set<String>,
+    pausedIds: Set<String> = emptySet(),
+    timedOutIds: Set<String> = emptySet(),
+    proxyGroups: List<ProxyGroup>,
+    settings: AppSettings,
+    bossWindow: BossHkWindow,
+    vnDate: String,
+    pendingMainMailSweep: Boolean = false,
+    towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
+    nowMs: Long = System.currentTimeMillis()
+): JSONObject {
+    val towerEval = computeTowerSpeedEvaluation(accounts, vnDate, nowMs)
+    val bossEval = computeBossSpeedEvaluation(accounts)
+    val dynPlan = selectNextAccountsForDynamicQueue(
+        accounts = accounts,
+        runningIds = runningIds,
+        pausedIds = pausedIds,
+        proxyGroups = proxyGroups,
+        settings = settings.copy(maxConcurrentTabs = 0),
+        vnDate = vnDate,
+        pendingMainMailSweep = pendingMainMailSweep,
+        towerSlowCooldownUntil = towerSlowCooldownUntil,
+        nowMs = nowMs,
+        ignoreGroupCap = true
+    )
+    val dailyQueue = JSONArray()
+    for (item in dynPlan.toStart) {
+        val a = item.account
+        val isPhase2Tower = !a.keepRunningAfterDaily && !accountNeedsPhase1Daily(a, vnDate) && accountWantsTower(a)
+        val groupTag = when {
+            a.role == "MAIN" && item.mailSweepOnly -> "MAIN_MAIL"
+            a.keepRunningAfterDaily -> "PINNED"
+            isPhase2Tower -> "TOWER"
+            else -> "DAILY"
+        }
+        dailyQueue.put(JSONObject().apply {
+            put("id", a.id)
+            put("username", a.username)
+            put("charName", a.charName)
+            put("sectShort", a.sectShort)
+            put("role", a.role)
+            put("keepRunning", a.keepRunningAfterDaily)
+            put("groupTag", groupTag)
+            put("towerTier", towerEval.byAccountId[a.id]?.toJson() ?: JSONObject.NULL)
+        })
+    }
+
+    val runningAccs = accounts.filter { runningIds.contains(it.id) && !pausedIds.contains(it.id) }
+    val bossPlan = selectBossHkWavePlan(
+        accounts = accounts,
+        runningAccounts = runningAccs,
+        pausedIds = pausedIds,
+        proxyGroups = proxyGroups,
+        settings = settings,
+        bossWindow = bossWindow,
+        vnDate = vnDate,
+        timedOutIds = timedOutIds
+    )
+    val accMap = accounts.associateBy { it.id }
+    val bossQueue = JSONArray()
+    for (id in bossPlan.pendingQueueIds) {
+        val a = accMap[id] ?: continue
+        bossQueue.put(JSONObject().apply {
+            put("id", a.id)
+            put("username", a.username)
+            put("charName", a.charName)
+            put("sectShort", a.sectShort)
+            put("role", a.role)
+            put("keepRunning", a.keepRunningAfterDaily)
+            put("bossTier", bossEval.byAccountId[a.id]?.toJson() ?: JSONObject.NULL)
+        })
+    }
+
+    return JSONObject().apply {
+        put("dailyQueue", dailyQueue)
+        put("bossQueue", bossQueue)
+    }
 }

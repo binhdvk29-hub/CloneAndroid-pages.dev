@@ -14,6 +14,7 @@ class ConfigStore(private val dataDir: File) {
     private var settings: AppSettings = AppSettings()
     private val proxyGroups: MutableList<ProxyGroup> = mutableListOf(ProxyGroup.defaultDirect())
     private val accounts: MutableList<AccountRecord> = mutableListOf()
+    private val rareLootHistory: MutableList<RareLootEntry> = mutableListOf()
 
     fun ensureDirs() {
         if (!dataDir.exists()) dataDir.mkdirs()
@@ -65,6 +66,13 @@ class ConfigStore(private val dataDir: File) {
                     }
                 }
             }
+            val lootArr = parsed.optJSONArray("rareLootHistory")
+            rareLootHistory.clear()
+            if (lootArr != null) {
+                for (i in 0 until lootArr.length().coerceAtMost(120)) {
+                    RareLootEntry.fromJson(lootArr.optJSONObject(i))?.let { rareLootHistory.add(it) }
+                }
+            }
             if (migrated) saveLocked()
         } catch (_: Exception) {
             saveLocked()
@@ -78,6 +86,7 @@ class ConfigStore(private val dataDir: File) {
             put("settings", settings.toJson())
             put("proxyGroups", JSONArray().apply { proxyGroups.forEach { put(it.toJson()) } })
             put("accounts", JSONArray().apply { accounts.forEach { put(it.toJson(maskPassword = false)) } })
+            put("rareLootHistory", JSONArray().apply { rareLootHistory.forEach { put(it.toJson()) } })
         }
         val tmp = File(dataDir, "db.json.tmp")
         tmp.writeText(root.toString(2), Charsets.UTF_8)
@@ -686,6 +695,113 @@ class ConfigStore(private val dataDir: File) {
         true
     }
 
+    fun recordAccountBossDuration(accId: String, durSec: Int): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0 || durSec <= 0) return@synchronized false
+        val clean = durSec.coerceIn(1, 1800)
+        val acc = accounts[idx]
+        val cur = acc.dailyProgress
+        val nextAvg = if (cur.bossAvgSec > 0) kotlin.math.round(0.6 * cur.bossAvgSec + 0.4 * clean).toInt() else clean
+        accounts[idx] = acc.copy(
+            dailyProgress = cur.copy(
+                bossLastSec = clean,
+                bossSamples = cur.bossSamples + 1,
+                bossAvgSec = nextAvg
+            )
+        )
+        saveLocked()
+        true
+    }
+
+    fun addAccountRunSeconds(accId: String, deltaSec: Long, vnDate: String = "", persist: Boolean = true): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0 || deltaSec <= 0L) return@synchronized false
+        val acc = accounts[idx]
+        val d = vnDate.ifBlank { currentVnDate() }
+        val st = acc.stats
+        val prevToday = if (st.runDate == d) st.runSecondsToday else 0L
+        accounts[idx] = acc.copy(
+            stats = st.copy(
+                runDate = d,
+                runSecondsToday = prevToday + deltaSec,
+                totalRunSeconds = st.totalRunSeconds + deltaSec
+            )
+        )
+        if (persist) saveLocked()
+        true
+    }
+
+    fun updateAccountSmartTgd(
+        accId: String,
+        tgdUntilMs: Long? = null,
+        smartTgdState: String? = null,
+        smartTgdNote: String? = null,
+        deferredUntilMs: Long? = null
+    ): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized false
+        val acc = accounts[idx]
+        var cur = acc.dailyProgress
+        var changed = false
+        if (tgdUntilMs != null && tgdUntilMs >= 0L && cur.tgdUntilMs != tgdUntilMs) {
+            cur = cur.copy(tgdUntilMs = tgdUntilMs)
+            changed = true
+        }
+        if (smartTgdState != null && cur.tgdSmartState != smartTgdState.trim()) {
+            cur = cur.copy(tgdSmartState = smartTgdState.trim())
+            changed = true
+        }
+        if (smartTgdNote != null && cur.tgdSmartNote != smartTgdNote.trim()) {
+            cur = cur.copy(tgdSmartNote = smartTgdNote.trim())
+            changed = true
+        }
+        if (deferredUntilMs != null && deferredUntilMs >= 0L && cur.tgdDeferredUntilMs != deferredUntilMs) {
+            cur = cur.copy(tgdDeferredUntilMs = deferredUntilMs)
+            changed = true
+        }
+        if (changed) {
+            accounts[idx] = acc.copy(dailyProgress = cur)
+            saveLocked()
+        }
+        changed
+    }
+
+    fun addRareLootEntry(
+        accountId: String,
+        username: String,
+        charName: String,
+        kind: String,
+        itemName: String,
+        vnDate: String = "",
+        at: Long = System.currentTimeMillis()
+    ): Boolean = synchronized(lock) {
+        if (itemName.isBlank()) return@synchronized false
+        rareLootHistory.add(
+            0,
+            RareLootEntry(
+                at = at,
+                vnDate = vnDate.ifBlank { currentVnDate() },
+                accountId = accountId,
+                username = username,
+                charName = charName,
+                kind = kind,
+                itemName = itemName.trim()
+            )
+        )
+        while (rareLootHistory.size > 120) rareLootHistory.removeAt(rareLootHistory.lastIndex)
+        saveLocked()
+        true
+    }
+
+    fun listRareLootHistory(): List<RareLootEntry> = synchronized(lock) { rareLootHistory.toList() }
+
+    fun clearRareLootHistory(): Int = synchronized(lock) {
+        val n = rareLootHistory.size
+        rareLootHistory.clear()
+        if (n > 0) saveLocked()
+        n
+    }
+
     fun resetDailyProgress(accId: String? = null): Int = synchronized(lock) {
         var count = 0
         for (i in accounts.indices) {
@@ -698,7 +814,11 @@ class ConfigStore(private val dataDir: File) {
                     towerFirstMeasureAt = prev.towerFirstMeasureAt.coerceAtLeast(0L),
                     towerSpeedSamples = prev.towerSpeedSamples.coerceAtLeast(0),
                     towerAbsFloor = prev.towerAbsFloor.coerceAtLeast(0),
-                    lastUyThacAt = prev.lastUyThacAt.coerceAtLeast(0L)
+                    lastUyThacAt = prev.lastUyThacAt.coerceAtLeast(0L),
+                    bossAvgSec = prev.bossAvgSec.coerceAtLeast(0),
+                    bossLastSec = prev.bossLastSec.coerceAtLeast(0),
+                    bossSamples = prev.bossSamples.coerceAtLeast(0),
+                    tgdUntilMs = prev.tgdUntilMs.coerceAtLeast(0L)
                 )
             )
             count++

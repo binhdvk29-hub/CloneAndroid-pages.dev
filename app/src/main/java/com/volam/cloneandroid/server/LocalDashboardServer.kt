@@ -261,6 +261,12 @@ class LocalDashboardServer(
             sendJson(out, 200, JSONObject().put("ok", true).put("resetCount", n))
             return
         }
+        if (method == "POST" && p == "/api/system/clear-rare-loot") {
+            val n = store.clearRareLootHistory()
+            broadcastSse("state", coordinator.getDashboardSnapshot().toString())
+            sendJson(out, 200, JSONObject().put("ok", true).put("clearedCount", n))
+            return
+        }
         if (method == "GET" && p == "/api/system/update-status") {
             val force = query.contains("force=1")
             val st = coordinator.updater.getStatus(forceRemote = force)
@@ -453,7 +459,7 @@ class LocalDashboardServer(
                     "stop" -> runBlocking { coordinator.stopAccount(id, gracefulLogout = false) }
                     "visible" -> runBlocking { coordinator.openVisibleInspector(id) }
                     "transfer" -> {
-                        val trRes = runBlocking { coordinator.runTransferForAccount(id) }
+                        val trRes = runBlocking { coordinator.runTransferForAccount(id, manual = true) }
                         sendJson(out, 200, trRes)
                         return
                     }

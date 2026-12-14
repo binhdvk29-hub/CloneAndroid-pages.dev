@@ -296,7 +296,10 @@ data class AccountStats(
     val dailyDate: String = "",
     val knbSentToday: Long = 0L,
     val itemsSentToday: Int = 0,
-    val transfersToday: Int = 0
+    val transfersToday: Int = 0,
+    val runDate: String = "",
+    val runSecondsToday: Long = 0L,
+    val totalRunSeconds: Long = 0L
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("totalGoldSent", totalGoldSent)
@@ -308,6 +311,9 @@ data class AccountStats(
         put("knbSentToday", knbSentToday)
         put("itemsSentToday", itemsSentToday)
         put("transfersToday", transfersToday)
+        put("runDate", runDate)
+        put("runSecondsToday", runSecondsToday)
+        put("totalRunSeconds", totalRunSeconds)
     }
 
     companion object {
@@ -322,7 +328,47 @@ data class AccountStats(
                 dailyDate = obj.optString("dailyDate", ""),
                 knbSentToday = obj.optLong("knbSentToday", 0L).coerceAtLeast(0L),
                 itemsSentToday = obj.optInt("itemsSentToday", 0).coerceAtLeast(0),
-                transfersToday = obj.optInt("transfersToday", 0).coerceAtLeast(0)
+                transfersToday = obj.optInt("transfersToday", 0).coerceAtLeast(0),
+                runDate = obj.optString("runDate", ""),
+                runSecondsToday = obj.optLong("runSecondsToday", 0L).coerceAtLeast(0L),
+                totalRunSeconds = obj.optLong("totalRunSeconds", 0L).coerceAtLeast(0L)
+            )
+        }
+    }
+}
+
+data class RareLootEntry(
+    val at: Long = System.currentTimeMillis(),
+    val vnDate: String = "",
+    val accountId: String = "",
+    val username: String = "",
+    val charName: String = "",
+    val kind: String = "",
+    val itemName: String = ""
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("at", at)
+        put("vnDate", vnDate)
+        put("accountId", accountId)
+        put("username", username)
+        put("charName", charName)
+        put("kind", kind)
+        put("itemName", itemName)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): RareLootEntry? {
+            if (obj == null) return null
+            val name = obj.optString("itemName", "").trim()
+            if (name.isEmpty()) return null
+            return RareLootEntry(
+                at = obj.optLong("at", System.currentTimeMillis()),
+                vnDate = obj.optString("vnDate", ""),
+                accountId = obj.optString("accountId", ""),
+                username = obj.optString("username", ""),
+                charName = obj.optString("charName", ""),
+                kind = obj.optString("kind", ""),
+                itemName = name
             )
         }
     }
@@ -338,6 +384,13 @@ data class DailyProgress(
     val towerFloorToday: Int = 0,
     val towerAbsFloor: Int = 0,
     val lastUyThacAt: Long = 0L,
+    val bossAvgSec: Int = 0,
+    val bossLastSec: Int = 0,
+    val bossSamples: Int = 0,
+    val tgdUntilMs: Long = 0L,
+    val tgdSmartState: String = "",
+    val tgdSmartNote: String = "",
+    val tgdDeferredUntilMs: Long = 0L,
     val bossHkSlotsDone: List<String> = emptyList(),
     val bossHkKillsDate: String = "",
     val bossHkKillsToday: Int = 0,
@@ -355,6 +408,13 @@ data class DailyProgress(
         put("towerFloorToday", towerFloorToday)
         put("towerAbsFloor", towerAbsFloor)
         put("lastUyThacAt", lastUyThacAt)
+        put("bossAvgSec", bossAvgSec)
+        put("bossLastSec", bossLastSec)
+        put("bossSamples", bossSamples)
+        put("tgdUntilMs", tgdUntilMs)
+        put("tgdSmartState", tgdSmartState)
+        put("tgdSmartNote", tgdSmartNote)
+        put("tgdDeferredUntilMs", tgdDeferredUntilMs)
         put("bossHkSlotsDone", JSONArray(bossHkSlotsDone))
         put("bossHkKillsDate", bossHkKillsDate)
         put("bossHkKillsToday", bossHkKillsToday)
@@ -391,6 +451,13 @@ data class DailyProgress(
                 towerFloorToday = obj.optInt("towerFloorToday", 0).coerceIn(0, 1000),
                 towerAbsFloor = obj.optInt("towerAbsFloor", 0).coerceAtLeast(0),
                 lastUyThacAt = obj.optLong("lastUyThacAt", 0L).coerceAtLeast(0L),
+                bossAvgSec = obj.optInt("bossAvgSec", 0).coerceAtLeast(0),
+                bossLastSec = obj.optInt("bossLastSec", 0).coerceAtLeast(0),
+                bossSamples = obj.optInt("bossSamples", 0).coerceAtLeast(0),
+                tgdUntilMs = obj.optLong("tgdUntilMs", 0L).coerceAtLeast(0L),
+                tgdSmartState = obj.optString("tgdSmartState", ""),
+                tgdSmartNote = obj.optString("tgdSmartNote", ""),
+                tgdDeferredUntilMs = obj.optLong("tgdDeferredUntilMs", 0L).coerceAtLeast(0L),
                 bossHkSlotsDone = slots,
                 bossHkKillsDate = obj.optString("bossHkKillsDate", ""),
                 bossHkKillsToday = obj.optInt("bossHkKillsToday", 0).coerceAtLeast(0),
@@ -656,7 +723,8 @@ data class WorkerRuntimeState(
     var towerTrackDate: String = "",
     var towerLiveFpm: Double = -1.0,
     var towerSampleReady: Boolean = false,
-    var lastTowerMetricPersistAt: Long = 0L
+    var lastTowerMetricPersistAt: Long = 0L,
+    var lastRunMeterAt: Long = 0L
 )
 
 data class LogEntry(

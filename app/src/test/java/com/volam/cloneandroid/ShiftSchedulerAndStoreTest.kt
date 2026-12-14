@@ -738,30 +738,35 @@ class ShiftSchedulerAndStoreTest {
         val qRoll = selectNextAccountsForDynamicQueue(listOf(onlyT, dailyAcc), emptySet(), emptySet(), groups, settings2, vnDate, nowMs = now)
         assertEquals(listOf("d1", "onlyT"), qRoll.toStart.map { it.account.id })
 
-        // Day 1 (< 24h): evaluation MEASURING, swap stays empty
-        val firstAt = now - (10 * 3_600_000L)
+        // Immediate speed evaluation without waiting 24h: tiers FAST / MEDIUM / SLOW & immediate swaps
+        val firstAt = now - 600_000L
         val slow1 = AccountRecord(id = "slow1", username = "slow1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 4.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
         val mid1 = AccountRecord(id = "mid1", username = "mid1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 7.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
         val fast1 = AccountRecord(id = "fast1", username = "fast1", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 12.5, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
         val evalDay1 = computeTowerSpeedEvaluation(listOf(slow1, mid1, fast1), vnDate, now)
-        assertFalse(evalDay1.evalReady)
-        assertEquals("MEASURING", evalDay1.byAccountId["fast1"]?.tier)
+        assertTrue(evalDay1.evalReady)
+        assertEquals("FAST", evalDay1.byAccountId["fast1"]?.tier)
+        assertEquals("MEDIUM", evalDay1.byAccountId["mid1"]?.tier)
+        assertEquals("SLOW", evalDay1.byAccountId["slow1"]?.tier)
 
         val rtsDay1 = mapOf("slow1" to WorkerRuntimeState(accountId = "slow1", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 4.0, towerLatestFloor = 250, towerMeasureStartAt = now - 240_000L))
         val swapDay1 = selectTowerSpeedSwapPlan(listOf(slow1, mid1, fast1), listOf(slow1), rtsDay1, emptySet(), groups, settings2, vnDate, emptyMap(), now)
-        assertTrue(swapDay1.swaps.isEmpty())
+        assertEquals(1, swapDay1.swaps.size)
+        assertEquals("slow1", swapDay1.swaps[0].stopAccount.id)
+        assertEquals("fast1", swapDay1.swaps[0].startAccount.id)
 
-        // After 24h -> tiers FAST / MEDIUM / SLOW + slow-to-fast swaps
+        // Pinned account (keepRunningAfterDaily) gets PINNED tier & protected from swaps
         val after24h = firstAt + TOWER_EVAL_MIN_AGE_MS + 60_000L
-        val evalReady3 = computeTowerSpeedEvaluation(listOf(slow1, mid1, fast1), vnDate, after24h)
+        val keepSlow = AccountRecord(id = "keepSlow", username = "keepSlow", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, keepRunningAfterDaily = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 2.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
+        val nearTop = AccountRecord(id = "nearTop", username = "nearTop", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 3.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
+        val evalReady3 = computeTowerSpeedEvaluation(listOf(slow1, mid1, fast1, keepSlow, nearTop), vnDate, after24h)
         assertTrue(evalReady3.evalReady)
         assertEquals("FAST", evalReady3.byAccountId["fast1"]?.tier)
         assertEquals("MEDIUM", evalReady3.byAccountId["mid1"]?.tier)
-        assertEquals("SLOW", evalReady3.byAccountId["slow1"]?.tier)
-
+        assertEquals("MEDIUM", evalReady3.byAccountId["slow1"]?.tier)
+        assertEquals("SLOW", evalReady3.byAccountId["nearTop"]?.tier)
+        assertEquals("PINNED", evalReady3.byAccountId["keepSlow"]?.tier)
         val settings3 = store.getSettings().copy(maxAccountsPerIp = 8, maxConcurrentTabs = 3)
-        val keepSlow = AccountRecord(id = "keepSlow", username = "keepSlow", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, keepRunningAfterDaily = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 2.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
-        val nearTop = AccountRecord(id = "nearTop", username = "nearTop", password = "1", role = "CLONE", proxyGroupId = "direct", enabled = true, autoConfig = AutoConfig(thapNeDon = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 3.0, towerSpeedDate = vnDate, towerFirstMeasureAt = firstAt))
         val rts = mapOf(
             "slow1" to WorkerRuntimeState(accountId = "slow1", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 4.0, towerLatestFloor = 250, towerMeasureStartAt = after24h - 240_000L),
             "keepSlow" to WorkerRuntimeState(accountId = "keepSlow", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 2.0, towerLatestFloor = 150, towerMeasureStartAt = after24h - 240_000L),
@@ -1094,5 +1099,46 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(uiJs.contains("vlm_col_widths_v1"))
         assertTrue(uiJs.contains("vlm_split_top_ratio_v1"))
         assertTrue(uiJs.contains("initRowPointerReorder"))
+    }
+
+    @Test
+    fun androidSmartTgd_bossSpeedTiers_peasantAudit_andRareLootWorkNatively() {
+        val dir = tempFolder.newFolder("android_smart_tgd")
+        val store = ConfigStore(dir)
+        store.load()
+        val vnDate = "2026-12-14"
+        val acc = store.upsertAccount(JSONObject().put("username", "aud_and").put("password", "1").put("role", "CLONE"))
+        store.recordAccountBossDuration(acc.id, 48)
+        store.addAccountRunSeconds(acc.id, 1800L, vnDate)
+        store.recordTransferStats(acc.id, gold = 0L, knb = 1000L, items = 1, vnDate = vnDate)
+        store.updateAccountSmartTgd(acc.id, tgdUntilMs = 1765700000000L, smartTgdState = "HOLD_NEXT_CYCLE", smartTgdNote = "Giữ KNB sau 12h")
+        store.addRareLootEntry(acc.id, acc.username, "AudChar", "Đồ Phổ", "Đồ Phổ Vũ Khí", vnDate)
+
+        val reloaded = ConfigStore(dir).apply { load() }
+        val rAcc = reloaded.getAccount(acc.id)!!
+        assertEquals(48, rAcc.dailyProgress.bossAvgSec)
+        assertEquals(1800L, rAcc.stats.runSecondsToday)
+        assertEquals("HOLD_NEXT_CYCLE", rAcc.dailyProgress.tgdSmartState)
+        assertEquals(1, reloaded.listRareLootHistory().size)
+        assertEquals(1, reloaded.clearRareLootHistory())
+        assertTrue(reloaded.listRareLootHistory().isEmpty())
+
+        val bossSlow = AccountRecord(id = "bs", username = "bs", password = "1", role = "CLONE", dailyProgress = DailyProgress(bossAvgSec = 400))
+        val bossFast = AccountRecord(id = "bf", username = "bf", password = "1", role = "CLONE", dailyProgress = DailyProgress(bossAvgSec = 40))
+        val bossPin = AccountRecord(id = "bp", username = "bp", password = "1", role = "CLONE", keepRunningAfterDaily = true, dailyProgress = DailyProgress(bossAvgSec = 600))
+        val bossEval = com.volam.cloneandroid.core.computeBossSpeedEvaluation(listOf(bossSlow, bossFast, bossPin))
+        assertEquals("FAST", bossEval.byAccountId["bf"]?.tier)
+        assertEquals("SLOW", bossEval.byAccountId["bs"]?.tier)
+        assertEquals("PINNED", bossEval.byAccountId["bp"]?.tier)
+
+        val groups = listOf(ProxyGroup(id = "direct", name = "IP Gốc"))
+        val bossPlan = selectBossHkWavePlan(listOf(bossSlow, bossFast, bossPin), emptyList(), emptySet(), groups, reloaded.getSettings(), com.volam.cloneandroid.core.BossHkWindow(true, "FIGHT", 720, "${vnDate}_720"), vnDate)
+        assertEquals(listOf("bp", "bf", "bs"), bossPlan.toStart.map { it.id })
+
+        val uiJs = listOf(File("app/src/main/assets/ui/app.js"), File("src/main/assets/ui/app.js")).first { it.exists() }.readText(Charsets.UTF_8)
+        val tpl = listOf(File("app/src/main/assets/js/autopilot-template.js"), File("src/main/assets/js/autopilot-template.js")).first { it.exists() }.readText(Charsets.UTF_8)
+        assertTrue(uiJs.contains("buildSmartTgdAlertHtml"))
+        assertTrue(uiJs.contains("Sổ Kiểm Toán Nông Dân"))
+        assertTrue(tpl.contains("evaluateSmartTgdPolicy"))
     }
 }

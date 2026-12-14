@@ -546,6 +546,15 @@ class CoordinatorService : Service() {
                 val name = d.optString("n", "")
                 if (name.isNotEmpty()) {
                     val kind = if (d.optString("k") == "dp") "Đồ Phổ" else "Trang Bị Hoàng Kim"
+                    val accRare = store.getAccount(accountId)
+                    store.addRareLootEntry(
+                        accountId = accountId,
+                        username = accRare?.username ?: "",
+                        charName = rt.charName.ifBlank { accRare?.charName ?: "" },
+                        kind = kind,
+                        itemName = name,
+                        vnDate = getVnClock().vnDate
+                    )
                     logMsg(accountId, "🎁 Nhặt được $kind: $name!", "success")
                 }
             }
@@ -601,6 +610,19 @@ class CoordinatorService : Service() {
                 if (nextShort.isNotEmpty() || nextSect.isNotEmpty() || nextSkill.isNotEmpty()) {
                     store.updateAccountSect(accountId, nextShort, nextSect, nextSkill)
                 }
+                val smartTgdState = d.optString("smartTgdState", "").trim()
+                if (smartTgdState.isNotEmpty()) {
+                    val tgdUntil = if (d.has("tgdUntilMs") && !d.isNull("tgdUntilMs")) d.optLong("tgdUntilMs", -1L).takeIf { it >= 0L } else null
+                    val clearDefer = if (smartTgdState == "ACTIVE" || smartTgdState == "BUY_NOW") 0L else null
+                    store.updateAccountSmartTgd(
+                        accId = accountId,
+                        tgdUntilMs = tgdUntil,
+                        smartTgdState = smartTgdState,
+                        smartTgdNote = d.optString("smartTgdNote", ""),
+                        deferredUntilMs = clearDefer
+                    )
+                }
+                flushRunMeter(accountId, rt, vnDateTel, false)
                 if (accTel != null && d.has("inGameAutoTgd") && !d.isNull("inGameAutoTgd") && !accTel.autoConfig.theGiaoDichPendingPush) {
                     store.syncInGameAutoTgd(accountId, d.optBoolean("inGameAutoTgd", false))
                 }
@@ -749,11 +771,42 @@ class CoordinatorService : Service() {
             }
             if (baseAt <= 0L) return
             val durSec = ((System.currentTimeMillis() - baseAt) / 1000L).toInt().coerceIn(1, 1800)
+            rt?.accountId?.takeIf { it.isNotEmpty() }?.let { store.recordAccountBossDuration(it, durSec) }
             bossSlotDurationsSec.add(durSec)
             if (bossSlotDurationsSec.size > 500) bossSlotDurationsSec.removeAt(0)
             bossTodayDurationsSec.add(durSec)
             if (bossTodayDurationsSec.size > 500) bossTodayDurationsSec.removeAt(0)
         }
+    }
+
+    private fun flushRunMeter(accountId: String, rt: WorkerRuntimeState?, vnDate: String, forcePersist: Boolean = false) {
+        if (rt == null) return
+        val now = System.currentTimeMillis()
+        if (rt.status !in listOf("RUNNING", "TRANSFERRING")) {
+            rt.lastRunMeterAt = 0L
+            return
+        }
+        if (rt.lastRunMeterAt <= 0L) {
+            rt.lastRunMeterAt = if (rt.startedAt != null && rt.startedAt!! > 0L) maxOf(rt.startedAt!!, now - 60_000L) else now
+            return
+        }
+        val elapsedSec = ((now - rt.lastRunMeterAt) / 1000L)
+        if (elapsedSec <= 0L) return
+        if (!forcePersist && elapsedSec < 60L) return
+        rt.lastRunMeterAt = now
+        store.addAccountRunSeconds(accountId, elapsedSec.coerceAtMost(3600L), vnDate, persist = forcePersist || elapsedSec >= 120L)
+    }
+
+    private fun nextNoonVnMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("GMT+7")).apply {
+            timeInMillis = nowMs
+            set(java.util.Calendar.HOUR_OF_DAY, 12)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        if (cal.timeInMillis <= nowMs) cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
+        return cal.timeInMillis
     }
 
     private fun triggerImmediateSchedulerStep() {
@@ -1023,6 +1076,7 @@ class CoordinatorService : Service() {
     suspend fun stopAccount(accountId: String, gracefulLogout: Boolean = false, allowUyThac: Boolean = true) {
         val acc = store.getAccount(accountId)
         val rt = runtimeFor(accountId)
+        flushRunMeter(accountId, rt, getVnClock().vnDate, forcePersist = true)
         rt.launchGen++
         val slotIdx = rt.slotIndex
         var uyThacStarted = false
@@ -1210,11 +1264,18 @@ class CoordinatorService : Service() {
         return JSONObject().put("pending", true).put("charName", acc.charName)
     }
 
-    suspend fun runTransferForAccount(accountId: String): JSONObject {
+    suspend fun runTransferForAccount(accountId: String, manual: Boolean = false): JSONObject {
         val acc = store.getAccount(accountId) ?: return JSONObject().put("ok", false).put("error", "Không tìm thấy tài khoản")
         val rt = runtimeFor(accountId)
         if (rt.status != "RUNNING" || rt.slotIndex !in 1..MAX_ACCOUNTS_PER_IP) {
             return JSONObject().put("ok", false).put("error", "Tài khoản chưa sẵn sàng trong game")
+        }
+        val smartState = rt.telemetry.optString("smartTgdState", "")
+        if (!manual && acc.role != "MAIN" && acc.autoConfig.theGiaoDich && smartState in listOf("WAIT_NOON", "HOLD_NEXT_CYCLE")) {
+            val skipMsg = rt.telemetry.optString("smartTgdNote", "").ifBlank { "Thẻ GD thông minh đang giữ KNB sang lượt mới" }
+            logMsg(accountId, "🛡️ [${acc.username}] $skipMsg — giữ KNB trên acc, chưa gửi Thư.", "info")
+            rt.lastTransferAt = System.currentTimeMillis()
+            return JSONObject().put("ok", true).put("skipped", true).put("reason", skipMsg).put("sentKnb", 0).put("sentItems", 0)
         }
         val isMain = acc.role == "MAIN"
         val targetChar = resolveTargetMainCharName(acc)
@@ -1722,6 +1783,19 @@ class CoordinatorService : Service() {
                         logMsg(acc.id, "✅ [${acc.username}] Xong HĐ ngày → nhường slot cho $pendingDailyCount acc còn HĐ ngày (sẽ Leo Tháp ở Pha 2)!", "success")
                         stopAccount(acc.id, gracefulLogout = true)
                     }
+                    "DEFER_TGD_12H" -> {
+                        if (acc.keepRunningAfterDaily) continue
+                        rt.finishingOut = true
+                        val nextNoon = nextNoonVnMs(System.currentTimeMillis())
+                        store.updateAccountSmartTgd(
+                            accId = acc.id,
+                            smartTgdState = "WAIT_NOON",
+                            smartTgdNote = rt.telemetry.optString("smartTgdNote", "").ifBlank { "Chờ mốc 12:00 mua Thẻ GD & đổi KNB" },
+                            deferredUntilMs = nextNoon
+                        )
+                        logMsg(acc.id, "⏳ [${acc.username}] Đã xong việc buổi sáng → tạm nhường slot chờ mốc 12:00 mua Thẻ GD & đổi KNB!")
+                        stopAccount(acc.id, gracefulLogout = true)
+                    }
                     "DEFER_ONLY_TOWER" -> {
                         if (acc.keepRunningAfterDaily) continue
                         rt.finishingOut = true
@@ -1946,7 +2020,9 @@ class CoordinatorService : Service() {
         val vnClock = getVnClock()
         val pendingDailySnapCount = accounts.count { accountNeedsPhase1Daily(it, vnClock.vnDate) }
         val deferTowerSnap = false
-        val towerEval = computeTowerSpeedEvaluation(accounts, vnClock.vnDate, System.currentTimeMillis())
+        val nowSnapMs = System.currentTimeMillis()
+        val towerEval = computeTowerSpeedEvaluation(accounts, vnClock.vnDate, nowSnapMs)
+        val bossEval = computeBossSpeedEvaluation(accounts)
 
         val enrichedAccs = JSONArray()
         for (acc in accounts) {
@@ -1956,8 +2032,35 @@ class CoordinatorService : Service() {
             } else {
                 emptyList()
             }
+            val knbTodayAcc = if (acc.stats.dailyDate == vnClock.vnDate) acc.stats.knbSentToday else 0L
+            val liveDeltaSec = if (rt.status in listOf("RUNNING", "TRANSFERRING") && rt.lastRunMeterAt > 0L) {
+                ((nowSnapMs - rt.lastRunMeterAt) / 1000L).coerceAtLeast(0L)
+            } else 0L
+            val runSecToday = (if (acc.stats.runDate == vnClock.vnDate) acc.stats.runSecondsToday else 0L) + liveDeltaSec
+            val knbPerHour = if (runSecToday >= 60L) {
+                kotlin.math.round((knbTodayAcc * 3600.0 / runSecToday) * 10.0) / 10.0
+            } else knbTodayAcc.toDouble()
+            val tgdState = rt.telemetry.optString("smartTgdState", "").ifBlank { acc.dailyProgress.tgdSmartState }
+            val knbRem = rt.telemetry.optInt("knbRem", 0)
+            val hasAff = rt.telemetry.has("knbAffordable") && !rt.telemetry.isNull("knbAffordable")
+            val bottleneck = when {
+                acc.keepRunningAfterDaily -> "📌 Ghim giữ chạy (không phân tốp)"
+                tgdState == "WAIT_NOON" -> "⏳ Chờ mốc 12:00 mua Thẻ GD"
+                tgdState == "HOLD_NEXT_CYCLE" -> "🛡️ Giữ KNB sau 12h sang lượt mới"
+                tgdState == "WAIT_KNBK" -> "⚠️ Thiếu 200 KNB khóa mua Thẻ GD"
+                hasAff && rt.telemetry.optInt("knbAffordable", 0) <= 0 && knbRem > 0 -> "⚠️ Hết Bạc (còn $knbRem KNB ngày)"
+                rt.error.isNotBlank() -> "❌ ${rt.error}"
+                else -> ""
+            }
             val accJson = acc.toJson(maskPassword = true)
             accJson.put("towerSpeedEval", towerEval.byAccountId[acc.id]?.toJson() ?: JSONObject.NULL)
+            accJson.put("bossSpeedEval", bossEval.byAccountId[acc.id]?.toJson() ?: JSONObject.NULL)
+            accJson.put("auditMetrics", JSONObject().apply {
+                put("knbSentToday", knbTodayAcc)
+                put("runMinutesToday", kotlin.math.round(runSecToday / 60.0).toInt())
+                put("knbPerHour", knbPerHour)
+                put("bottleneck", bottleneck)
+            })
             accJson.put("runtime", JSONObject().apply {
                 put("status", rt.status)
                 put("phase", rt.phase)
@@ -2070,6 +2173,23 @@ class CoordinatorService : Service() {
         val pgArr = JSONArray()
         proxyGroups.forEach { pgArr.put(it.toJson()) }
 
+        val activeRunIds = nonPausedRunning.map { it.id }.toSet()
+        val cooledCopy = synchronized(towerSlowCooldownUntil) { towerSlowCooldownUntil.toMap() }
+        val queuePreviewJson = computeQueueOrderPreviewJson(
+            accounts = accounts,
+            runningIds = activeRunIds,
+            pausedIds = paused,
+            timedOutIds = timedOutSnap,
+            proxyGroups = proxyGroups,
+            settings = settings,
+            bossWindow = bossWin,
+            vnDate = vnClock.vnDate,
+            pendingMainMailSweep = pendingMainMailSweep,
+            towerSlowCooldownUntil = cooledCopy,
+            nowMs = nowSnapMs
+        )
+        val rareArr = JSONArray().apply { store.listRareLootHistory().forEach { put(it.toJson()) } }
+
         return JSONObject().apply {
             put("schedulerRunning", schedulerRunning)
             put("system", getSystemMetrics())
@@ -2077,6 +2197,8 @@ class CoordinatorService : Service() {
             put("proxyGroups", pgArr)
             put("accounts", enrichedAccs)
             put("shifts", shiftSummary)
+            put("queuePreview", queuePreviewJson)
+            put("rareLootHistory", rareArr)
             put("queueSummary", JSONObject().apply {
                 put("vnDate", vnClock.vnDate)
                 put("schedulerMode", settings.schedulerMode)
