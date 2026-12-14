@@ -522,15 +522,24 @@ open class BaseSlotWorkerService : Service() {
                     })
                 }
 
-                // Soft reload guard to reset accumulated Chromium caches
+                // Soft reload guard to reset accumulated Chromium caches safely via __pcQueryGame('f5'/'luu')
                 val reloadMs = sess.softReloadMin * 60_000L
                 if (sess.lastReloadAt > 0L && (now - sess.lastReloadAt) >= reloadMs) {
-                    sess.lastReloadAt = now
-                    wv.evaluateJavascript("(function(){return window.__pcSnapshotStorage?window.__pcSnapshotStorage():null;})();") { raw ->
-                        saveSnapshotFromEval(sess, raw)
-                        sess.autoInstalled = false
-                        wv.clearCache(false)
-                        wv.reload()
+                    evalAsyncJs(sess, "window.__pcQueryGame ? window.__pcQueryGame('f5', null, 3000) : null", 4000L) { f5Wrap ->
+                        val f5Obj = f5Wrap?.optJSONObject("result")
+                        if (f5Obj != null && !f5Obj.optBoolean("ok", true)) {
+                            sess.lastReloadAt = System.currentTimeMillis() - (reloadMs - 5 * 60_000L).coerceAtLeast(0L)
+                        } else {
+                            sess.lastReloadAt = System.currentTimeMillis()
+                            evalAsyncJs(sess, "window.__pcQueryGame ? window.__pcQueryGame('luu', null, 3000) : null", 4000L) {
+                                wv.evaluateJavascript("(function(){return window.__pcSnapshotStorage?window.__pcSnapshotStorage():null;})();") { raw ->
+                                    saveSnapshotFromEval(sess, raw)
+                                    sess.autoInstalled = false
+                                    wv.clearCache(false)
+                                    wv.reload()
+                                }
+                            }
+                        }
                     }
                 }
             } finally {
@@ -837,15 +846,17 @@ open class BaseSlotWorkerService : Service() {
             finishStop(session, gracefulLogout, false, requestId)
             return
         }
-        wv.evaluateJavascript("(function(){return window.__pcSnapshotStorage?window.__pcSnapshotStorage():null;})();") { raw ->
-            saveSnapshotFromEval(session, raw)
-            if (gracefulLogout) {
-                evalAsyncJs(session, JsScripts.buildCleanLogoutScript(enableUyThac), 5500L) { resJson ->
-                    val uyStarted = resJson?.optBoolean("uyThac", false) == true
-                    finishStop(session, true, uyStarted, requestId)
+        evalAsyncJs(session, "window.__pcQueryGame ? window.__pcQueryGame('luu', null, 2500) : null", 3000L) {
+            wv.evaluateJavascript("(function(){return window.__pcSnapshotStorage?window.__pcSnapshotStorage():null;})();") { raw ->
+                saveSnapshotFromEval(session, raw)
+                if (gracefulLogout) {
+                    evalAsyncJs(session, JsScripts.buildCleanLogoutScript(enableUyThac), 5500L) { resJson ->
+                        val uyStarted = resJson?.optBoolean("uyThac", false) == true
+                        finishStop(session, true, uyStarted, requestId)
+                    }
+                } else {
+                    finishStop(session, false, false, requestId)
                 }
-            } else {
-                finishStop(session, false, false, requestId)
             }
         }
     }

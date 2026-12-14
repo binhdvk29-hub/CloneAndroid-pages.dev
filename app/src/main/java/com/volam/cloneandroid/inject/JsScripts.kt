@@ -127,6 +127,18 @@ object JsScripts {
           localStorage.setItem(k, initSnap[k]);
         }
       }
+      if (initSnap.__sessionStorage && typeof initSnap.__sessionStorage === 'object') {
+        var sKeys = Object.keys(initSnap.__sessionStorage);
+        for (var si = 0; si < sKeys.length; si++) {
+          var sk = sKeys[si];
+          if (typeof initSnap.__sessionStorage[sk] === 'string' && !sessionStorage.getItem(sk)) {
+            sessionStorage.setItem(sk, initSnap.__sessionStorage[sk]);
+          }
+        }
+      }
+      if (typeof initSnap.jxidle_slot === 'string' && /^[0-9]$/.test(initSnap.jxidle_slot) && !sessionStorage.getItem('jxidle_in')) {
+        sessionStorage.setItem('jxidle_in', initSnap.jxidle_slot);
+      }
     }
     var seed = $seedJson;
     if (seed && !localStorage.getItem('jxDev')) {
@@ -142,6 +154,17 @@ object JsScripts {
         if (k) out[k] = localStorage.getItem(k);
       }
     } catch (eOut) {}
+    try {
+      var sessAuth = {};
+      for (var j = 0; j < sessionStorage.length; j++) {
+        var sk = sessionStorage.key(j);
+        if (sk && (/^(h5auth_)?jxidle_auth/.test(sk) || sk === 'jxidle_in')) {
+          var sv = sessionStorage.getItem(sk);
+          if (typeof sv === 'string') sessAuth[sk] = sv;
+        }
+      }
+      if (Object.keys(sessAuth).length > 0) out.__sessionStorage = sessAuth;
+    } catch (eSessOut) {}
     return out;
   };
 
@@ -177,13 +200,45 @@ object JsScripts {
   try {
     window.__pcGameState = null;
     window.__pcCharName = '';
+    window.__pcLastMoiId = 0;
     var lastStateEmitAt = 0;
+    var lastMultiSessionEmitAt = 0;
     var lastEmitGold = null;
     var lastEmitKnb = null;
+    var pendingHoi = {};
+    var hoiSeq = 0;
+
+    window.__pcQueryGame = function (k, extra, timeoutMs) {
+      return new Promise(function (resolve) {
+        var hid = 'pc_hoi_' + (++hoiSeq) + '_' + Date.now();
+        var timer = setTimeout(function () {
+          delete pendingHoi[hid];
+          resolve(null);
+        }, Math.max(500, Number(timeoutMs) || 4000));
+        pendingHoi[hid] = function (res) {
+          clearTimeout(timer);
+          delete pendingHoi[hid];
+          resolve(res);
+        };
+        try {
+          var msgObj = Object.assign({ vlm: 'hoi', id: hid, k: String(k || '') }, extra && typeof extra === 'object' ? extra : {});
+          window.postMessage(msgObj, location.origin);
+        } catch (ePost) {
+          clearTimeout(timer);
+          delete pendingHoi[hid];
+          resolve(null);
+        }
+      });
+    };
+
     window.addEventListener('message', function (e) {
       try {
         var d = e && e.data;
         if (!d || typeof d !== 'object' || e.source !== window) return;
+        if (d.vlm === 'tra' && typeof d.id === 'string' && pendingHoi[d.id]) {
+          pendingHoi[d.id](d.r || null);
+          return;
+        }
         if (d.vlm === 'st' && d.st && typeof d.st === 'object') {
           window.__pcGameState = d.st;
           var nm = String(d.st.ten || d.st.name || '').trim();
@@ -191,10 +246,23 @@ object JsScripts {
             window.__pcCharName = nm;
             emitToHost('charName', nm);
           }
+          var now = Date.now();
+          if (d.st.phien === 'da' && now - lastMultiSessionEmitAt >= 60000) {
+            lastMultiSessionEmitAt = now;
+            emitToHost('multiSession', { ten: nm || window.__pcCharName || '', phien: 'da' });
+          }
+          if (Array.isArray(d.st.moi)) {
+            for (var mi = 0; mi < d.st.moi.length; mi++) {
+              var m = d.st.moi[mi];
+              if (m && typeof m.id === 'number' && m.id > (window.__pcLastMoiId || 0)) {
+                window.__pcLastMoiId = m.id;
+                emitToHost('rareDrop', { id: m.id, k: m.k || '', n: m.n || '' });
+              }
+            }
+          }
           var curKnb = typeof d.st.knb === 'number' ? d.st.knb : null;
           var curGold = typeof d.st.luong === 'number' ? d.st.luong : null;
           var changedCur = (curKnb !== lastEmitKnb || curGold !== lastEmitGold);
-          var now = Date.now();
           if ((changedCur && now - lastStateEmitAt >= 400) || (now - lastStateEmitAt >= 2000)) {
             lastStateEmitAt = now;
             lastEmitKnb = curKnb;
@@ -204,7 +272,8 @@ object JsScripts {
               knb: curKnb,
               knbk: typeof d.st.knbk === 'number' ? d.st.knbk : null,
               luong: curGold,
-              cap: typeof d.st.cap === 'number' ? d.st.cap : null
+              cap: typeof d.st.cap === 'number' ? d.st.cap : null,
+              phien: d.st.phien || ''
             });
           }
         }
@@ -583,6 +652,29 @@ object JsScripts {
   var cselEl = document.getElementById('csel');
   var csGoEl = document.getElementById('csGo');
   if (isVis(csGoEl) || isVis(cselEl)) {
+    var ipDuUntil = 0;
+    try { ipDuUntil = Number(localStorage.getItem('h5_ipdu') || 0) || 0; } catch (eIp) {}
+    var ipFullToast = '';
+    try {
+      var warnEls = document.querySelectorAll('#toast, .toast, [class*="toast"], .cs-warn');
+      for (var wi = 0; wi < warnEls.length; wi++) {
+        if (!isVis(warnEls[wi])) continue;
+        var wTxt = String(warnEls[wi].innerText || warnEls[wi].textContent || '').replace(/\s+/g, ' ').trim();
+        if (wTxt && /đã đủ số tài khoản đang chơi|tối đa.*tài khoản.*ip|ip_du/i.test(wTxt)) {
+          ipFullToast = wTxt.slice(0, 140);
+          break;
+        }
+      }
+    } catch (eWarn) {}
+    if ((ipDuUntil && ipDuUntil > Date.now()) || ipFullToast) {
+      return {
+        phase: 'IP_FULL',
+        action: ipFullToast || 'IP này đã đủ số tài khoản đang chơi (ip_du)',
+        loginError: ipFullToast || 'IP đã đủ 8 tài khoản đang chơi (ip_du)',
+        ipFullUntil: ipDuUntil > Date.now() ? ipDuUntil : (Date.now() + 180000)
+      };
+    }
+
     var targetChar = norm($cJson);
     var cardScope = isVis(cselEl) ? cselEl : document;
     var cards = cardScope.querySelectorAll('[data-slot], .cs-slot, .slot-card, .cs-card');

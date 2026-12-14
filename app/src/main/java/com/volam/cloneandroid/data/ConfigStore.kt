@@ -173,6 +173,18 @@ class ConfigStore(private val dataDir: File) {
         }
         var acc = AccountRecord.fromJson(patched, existing)
         if (acc.username.isBlank()) throw IllegalArgumentException("Tên tài khoản không được để trống")
+        val acPatch = patched.optJSONObject("autoConfig")
+        if (acPatch != null && acPatch.has("theGiaoDich")) {
+            val nextPending = when {
+                acPatch.optBoolean("_fromInGameSync", false) -> false
+                existing != null && existing.autoConfig.theGiaoDich != acc.autoConfig.theGiaoDich -> true
+                existing == null && acc.autoConfig.theGiaoDich -> true
+                else -> acc.autoConfig.theGiaoDichPendingPush
+            }
+            if (nextPending != acc.autoConfig.theGiaoDichPendingPush) {
+                acc = acc.copy(autoConfig = acc.autoConfig.copy(theGiaoDichPendingPush = nextPending))
+            }
+        }
 
         if (existingIdx >= 0) {
             if (existing != null && existing.dailyProgress.farmDoneDate.isNotEmpty() && didEnableNewDailyActivity(existing.autoConfig, acc.autoConfig)) {
@@ -381,6 +393,26 @@ class ConfigStore(private val dataDir: File) {
 
     fun applyAutoToAllAccounts(autoPatch: JSONObject): Int =
         applyPreset(autoPatch = autoPatch, transferPatch = null, scope = "ALL")
+
+    fun syncInGameAutoTgd(accId: String, enabled: Boolean, clearPendingPush: Boolean = false): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0) return@synchronized false
+        val acc = accounts[idx]
+        val curTgd = acc.autoConfig.theGiaoDich
+        val curPending = acc.autoConfig.theGiaoDichPendingPush
+        val nextPending = if (clearPendingPush) false else curPending
+        val changed = (curTgd != enabled) || (curPending != nextPending)
+        if (changed) {
+            accounts[idx] = acc.copy(
+                autoConfig = acc.autoConfig.copy(
+                    theGiaoDich = enabled,
+                    theGiaoDichPendingPush = nextPending
+                )
+            )
+            saveLocked()
+        }
+        changed
+    }
 
     fun applyTransferCategoriesToAll(categories: List<String> = TransferConfig.DEFAULT_CATEGORIES): Int = synchronized(lock) {
         val clean = categories.map { it.trim() }.filter { it.isNotEmpty() }
@@ -674,6 +706,7 @@ class ConfigStore(private val dataDir: File) {
     fun saveSessionSnapshot(accId: String, snapshot: JSONObject?) = synchronized(lock) {
         if (snapshot == null) return@synchronized
         ensureDirs()
-        sessionFile(accId).writeText(snapshot.toString(), Charsets.UTF_8)
+        val clean = JSONObject(snapshot.toString()).apply { remove("h5_ipdu") }
+        sessionFile(accId).writeText(clean.toString(), Charsets.UTF_8)
     }
 }

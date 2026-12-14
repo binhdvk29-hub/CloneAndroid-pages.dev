@@ -13,6 +13,7 @@ const val DEFAULT_GITHUB_REPO = "binhdvk29-hub/CloneAndroid-pages.dev"
 data class AutoConfig(
     val on: Boolean = true,
     val theGiaoDich: Boolean = false,
+    val theGiaoDichPendingPush: Boolean = false,
     val dt: Boolean = true,
     val ldtMua: Boolean = true,
     val k2k: Int = 0,
@@ -61,6 +62,7 @@ data class AutoConfig(
     fun toJson(): JSONObject = JSONObject().apply {
         put("on", on)
         put("theGiaoDich", theGiaoDich)
+        put("theGiaoDichPendingPush", theGiaoDichPendingPush)
         put("dt", dt)
         put("ldtMua", ldtMua)
         put("k2k", k2k)
@@ -117,9 +119,20 @@ data class AutoConfig(
             val s = patch.optString("thapOrbitSpeed", thapOrbitSpeed).uppercase().trim()
             if (s == "NORMAL" || s == "FAST" || s == "TURBO") s else "FAST"
         } else thapOrbitSpeed
+        val hasTgd = patch.has("theGiaoDich")
+        val nextTgd = if (hasTgd) patch.optBoolean("theGiaoDich", theGiaoDich) else theGiaoDich
+        val fromInGameSync = patch.optBoolean("_fromInGameSync", false)
+        val forcePushTgd = patch.optBoolean("_forcePushTgd", false)
+        val nextTgdPending = when {
+            patch.has("theGiaoDichPendingPush") -> patch.optBoolean("theGiaoDichPendingPush", theGiaoDichPendingPush)
+            fromInGameSync -> false
+            hasTgd && (nextTgd != theGiaoDich || forcePushTgd) -> true
+            else -> theGiaoDichPendingPush
+        }
         return copy(
             on = if (patch.has("on")) patch.optBoolean("on", on) else on,
-            theGiaoDich = if (patch.has("theGiaoDich")) patch.optBoolean("theGiaoDich", theGiaoDich) else theGiaoDich,
+            theGiaoDich = nextTgd,
+            theGiaoDichPendingPush = nextTgdPending,
             dt = if (patch.has("dt")) patch.optBoolean("dt", dt) else dt,
             ldtMua = if (patch.has("ldtMua")) patch.optBoolean("ldtMua", ldtMua) else ldtMua,
             k2k = if (patch.has("k2k")) patch.optInt("k2k", k2k) else k2k,

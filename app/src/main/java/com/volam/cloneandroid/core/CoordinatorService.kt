@@ -535,6 +535,30 @@ class CoordinatorService : Service() {
                 val ten = d.optString("ten", "")
                 if (ten.isNotEmpty()) onCharNameDetected(accountId, ten)
             }
+            "multiSession" -> {
+                val nowMs = System.currentTimeMillis()
+                if (rt.lastSeenAt != null && nowMs - (rt.lastSeenAt ?: 0L) >= 0L) {
+                    logMsg(accountId, "⚠️ Game báo trùng phiên đăng nhập ở thiết bị/cửa sổ khác!", "warn")
+                }
+            }
+            "rareDrop" -> {
+                val d = msg.optJSONObject("data") ?: return
+                val name = d.optString("n", "")
+                if (name.isNotEmpty()) {
+                    val kind = if (d.optString("k") == "dp") "Đồ Phổ" else "Trang Bị Hoàng Kim"
+                    logMsg(accountId, "🎁 Nhặt được $kind: $name!", "success")
+                }
+            }
+            "inGameAutoTgd" -> {
+                val d = msg.optJSONObject("data") ?: return
+                if (d.has("autoTgd") && !d.isNull("autoTgd")) {
+                    store.syncInGameAutoTgd(
+                        accId = accountId,
+                        enabled = d.optBoolean("autoTgd", false),
+                        clearPendingPush = d.optBoolean("clearPendingPush", false)
+                    )
+                }
+            }
             "telemetry" -> {
                 val d = msg.optJSONObject("data") ?: return
                 rt.telemetry = d
@@ -567,6 +591,9 @@ class CoordinatorService : Service() {
                         store.clearAccountFarmDone(accountId)
                         logMsg(accountId, "🔧 [${accTel.username}] Đồng bộ lại HĐ ngày từ server: còn [${incReasons.joinToString(", ")}] (gỡ Xong ngày ảo)!", "warn")
                     }
+                }
+                if (accTel != null && d.has("inGameAutoTgd") && !d.isNull("inGameAutoTgd") && !accTel.autoConfig.theGiaoDichPendingPush) {
+                    store.syncInGameAutoTgd(accountId, d.optBoolean("inGameAutoTgd", false))
                 }
                 updateTowerSpeedTracker(accountId, rt, d)
             }

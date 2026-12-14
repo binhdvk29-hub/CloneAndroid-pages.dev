@@ -301,14 +301,26 @@ class InspectActivity : Activity() {
               window.__pcVisibleInspect = true;
               window.__pcTabIndex = $tabIndex;
               window.__pcAccountId = $accQuote;
+              window.__pcEmitHost = function(type, data) {
+                try {
+                  if (window.AndroidBridge && window.AndroidBridge.onBridgeEvent) {
+                    window.AndroidBridge.onBridgeEvent(JSON.stringify({ type: type, accountId: $accQuote, data: data }));
+                  }
+                } catch(eEh) {}
+              };
               var dl = $localJson;
               if (dl && typeof dl === 'object') {
-                for (var k in dl) if (Object.prototype.hasOwnProperty.call(dl, k)) {
+                for (var k in dl) if (Object.prototype.hasOwnProperty.call(dl, k) && typeof dl[k] === 'string') {
                   var val = dl[k];
-                  if (k === 'jxidle_ui' && typeof val === 'string') {
+                  if (k === 'jxidle_ui') {
                     try { var u = JSON.parse(val); if (u && typeof u === 'object') { u.black = false; val = JSON.stringify(u); } } catch(eU) {}
                   }
                   localStorage.setItem(k, val);
+                }
+                if (dl.__sessionStorage && typeof dl.__sessionStorage === 'object') {
+                  for (var sk in dl.__sessionStorage) if (Object.prototype.hasOwnProperty.call(dl.__sessionStorage, sk) && typeof dl.__sessionStorage[sk] === 'string') {
+                    sessionStorage.setItem(sk, dl.__sessionStorage[sk]);
+                  }
                 }
               }
               var ds = $sessionJson;

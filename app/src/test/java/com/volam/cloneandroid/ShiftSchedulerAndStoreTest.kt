@@ -999,4 +999,65 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(tpl.contains("runAutoSellJunkIfDue"))
         assertTrue(tpl.contains("checkLbstRandomBossKill"))
     }
+
+    @Test
+    fun androidParity_tgdTwoWaySyncSessionStorageIpFullAndClassicDesktopUi() {
+        val dir = tempFolder.newFolder("android_parity")
+        val store = ConfigStore(dir)
+        store.load()
+        val acc = store.upsertAccount(
+            JSONObject()
+                .put("username", "tgd1")
+                .put("password", "p1")
+                .put("role", "CLONE")
+        )
+        assertFalse(acc.autoConfig.theGiaoDich)
+        assertFalse(acc.autoConfig.theGiaoDichPendingPush)
+
+        val upd = store.upsertAccount(
+            JSONObject()
+                .put("id", acc.id)
+                .put("autoConfig", JSONObject().put("theGiaoDich", true))
+        )
+        assertTrue(upd.autoConfig.theGiaoDich)
+        assertTrue(upd.autoConfig.theGiaoDichPendingPush)
+
+        assertTrue(store.syncInGameAutoTgd(acc.id, enabled = false, clearPendingPush = true))
+        val afterSync = store.getAccount(acc.id)!!
+        assertFalse(afterSync.autoConfig.theGiaoDich)
+        assertFalse(afterSync.autoConfig.theGiaoDichPendingPush)
+
+        store.saveSessionSnapshot(acc.id, JSONObject().put("jxidle_slot", "1").put("h5_ipdu", "999999999"))
+        val snapLoaded = store.loadSessionSnapshot(acc.id)!!
+        assertEquals("1", snapLoaded.optString("jxidle_slot"))
+        assertFalse(snapLoaded.has("h5_ipdu"))
+
+        val preload = JsScripts.buildPreloadScript(0, acc.id, 130, true, null, "seed-tgd")
+        assertTrue(preload.contains("__sessionStorage"))
+        assertTrue(preload.contains("__pcQueryGame"))
+        assertTrue(preload.contains("multiSession"))
+        assertTrue(preload.contains("rareDrop"))
+
+        val login = JsScripts.buildLoginAndProbeScript("u", "p", "", "")
+        assertTrue(login.contains("h5_ipdu"))
+        assertTrue(login.contains("IP_FULL"))
+
+        val uiHtmlFile = listOf(File("app/src/main/assets/ui/index.html"), File("src/main/assets/ui/index.html")).first { it.exists() }
+        val uiJsFile = listOf(File("app/src/main/assets/ui/app.js"), File("src/main/assets/ui/app.js")).first { it.exists() }
+        val uiHtml = uiHtmlFile.readText(Charsets.UTF_8)
+        val uiJs = uiJsFile.readText(Charsets.UTF_8)
+        assertFalse(uiHtml.contains("👁 Xem"))
+        assertFalse(uiJs.contains("👁 Xem"))
+        assertFalse(uiHtml.contains("WireGuard"))
+        assertTrue(uiJs.contains("addEventListener('dblclick'"))
+        assertTrue(uiJs.contains("/visible"))
+        assertTrue(uiJs.contains("id=\"aGd\""))
+        assertTrue(uiJs.contains("['basic', 'Cơ bản']"))
+        assertTrue(uiJs.contains("['android', 'Cài đặt Android']"))
+        assertTrue(uiJs.contains("id=\"setSmartScale8to16\""))
+        assertTrue(uiJs.contains("id=\"aAutoGamePrefs\""))
+        assertTrue(uiJs.contains("id=\"aSellJunk\""))
+        assertTrue(uiJs.contains("id=\"fServer\""))
+        assertTrue(uiJs.contains("KNB dồn 1 ngày"))
+    }
 }
