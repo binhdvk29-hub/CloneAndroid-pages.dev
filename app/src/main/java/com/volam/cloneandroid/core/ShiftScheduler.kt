@@ -677,6 +677,96 @@ fun hasIncompleteServerConfirmedDaily(account: AccountRecord, tel: JSONObject): 
     return reasons
 }
 
+data class EffectiveTopology(
+    val accounts: List<AccountRecord>,
+    val proxyGroups: List<ProxyGroup>,
+    val effectiveGroupByAccountId: Map<String, String>,
+    val effectiveProxyNameByAccountId: Map<String, String>
+)
+
+fun buildEffectiveTopology(
+    accounts: List<AccountRecord>,
+    proxyGroups: List<ProxyGroup>,
+    runningEffectiveGroupById: Map<String, String> = emptyMap(),
+    settings: AppSettings = AppSettings()
+): EffectiveTopology {
+    val capPerIp = settings.maxAccountsPerIp.coerceIn(1, MAX_ACCOUNTS_PER_IP)
+    fun getPoolCap(g: ProxyGroup?): Int = (g?.maxOnline ?: capPerIp).coerceIn(0, capPerIp)
+
+    val byId = proxyGroups.associateBy { it.id }
+    val extraPools = proxyGroups.filter { it.id != "direct" && it.autoPool && it.proxyUrl.isNotBlank() && getPoolCap(it) > 0 }
+    val poolIds = listOf("direct") + extraPools.map { it.id }
+    val poolCapById = poolIds.associateWith { id -> getPoolCap(byId[id]) }
+
+    val effectiveGroupByAccountId = HashMap<String, String>()
+    val effectiveProxyNameByAccountId = HashMap<String, String>()
+    val poolCount = poolIds.associateWith { 0 }.toMutableMap()
+    val unassignedDirect = ArrayList<AccountRecord>()
+
+    for (acc in accounts) {
+        val rawPid = acc.proxyGroupId.ifBlank { "direct" }
+        val isDirectOrMissing = rawPid == "direct" || !byId.containsKey(rawPid)
+        if (!isDirectOrMissing) {
+            effectiveGroupByAccountId[acc.id] = rawPid
+            effectiveProxyNameByAccountId[acc.id] = byId[rawPid]?.name ?: rawPid
+            continue
+        }
+        val stickyId = runningEffectiveGroupById[acc.id]
+        if (!stickyId.isNullOrBlank() && byId.containsKey(stickyId) && (poolCapById[stickyId] ?: 0) > 0) {
+            effectiveGroupByAccountId[acc.id] = stickyId
+            effectiveProxyNameByAccountId[acc.id] = byId[stickyId]?.name ?: stickyId
+            if (acc.enabled) poolCount[stickyId] = (poolCount[stickyId] ?: 0) + 1
+            continue
+        }
+        if (!acc.enabled || extraPools.isEmpty()) {
+            effectiveGroupByAccountId[acc.id] = "direct"
+            effectiveProxyNameByAccountId[acc.id] = byId["direct"]?.name ?: "IP Gốc"
+            if (acc.enabled) poolCount["direct"] = (poolCount["direct"] ?: 0) + 1
+            continue
+        }
+        unassignedDirect.add(acc)
+    }
+
+    if (unassignedDirect.isNotEmpty()) {
+        val ordered = unassignedDirect.withIndex().sortedWith(
+            compareBy<IndexedValue<AccountRecord>>(
+                { if (it.value.role == "MAIN") 0 else if (it.value.keepRunningAfterDaily) 1 else 2 },
+                { it.index }
+            )
+        ).map { it.value }
+
+        val eligibleOverflowPools = poolIds.filter { (poolCapById[it] ?: 0) > 0 }
+        for (acc in ordered) {
+            var chosen = ""
+            for (pid in eligibleOverflowPools) {
+                if ((poolCount[pid] ?: 0) < (poolCapById[pid] ?: 0)) {
+                    chosen = pid
+                    break
+                }
+            }
+            if (chosen.isEmpty()) {
+                chosen = eligibleOverflowPools.minByOrNull { pid ->
+                    (poolCount[pid] ?: 0).toDouble() / (poolCapById[pid] ?: 1).coerceAtLeast(1).toDouble()
+                } ?: "direct"
+            }
+            poolCount[chosen] = (poolCount[chosen] ?: 0) + 1
+            effectiveGroupByAccountId[acc.id] = chosen
+            effectiveProxyNameByAccountId[acc.id] = byId[chosen]?.name ?: chosen
+        }
+    }
+
+    val effectiveAccounts = accounts.map { acc ->
+        val effId = effectiveGroupByAccountId[acc.id] ?: "direct"
+        if (effId == acc.proxyGroupId) acc else acc.copy(proxyGroupId = effId)
+    }
+    return EffectiveTopology(
+        accounts = effectiveAccounts,
+        proxyGroups = proxyGroups,
+        effectiveGroupByAccountId = effectiveGroupByAccountId,
+        effectiveProxyNameByAccountId = effectiveProxyNameByAccountId
+    )
+}
+
 fun selectNextAccountsForDynamicQueue(
     accounts: List<AccountRecord>,
     runningIds: Set<String>,
@@ -686,6 +776,7 @@ fun selectNextAccountsForDynamicQueue(
     vnDate: String,
     pendingMainMailSweep: Boolean = false,
     towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
+    ipCooldownUntil: Map<String, Long> = emptyMap(),
     nowMs: Long = System.currentTimeMillis(),
     ignoreGroupCap: Boolean = false,
     manualPausedIds: Set<String> = emptySet()
@@ -710,6 +801,7 @@ fun selectNextAccountsForDynamicQueue(
     val vnClock = getVnClock(nowMs)
     val eligibleIdle = accounts.filter {
         if (!it.enabled || activeIds.contains(it.id) || manualPausedIds.contains(it.id)) return@filter false
+        if ((ipCooldownUntil[it.id] ?: 0L) > nowMs) return@filter false
         val defUntil = it.dailyProgress.tgdDeferredUntilMs
         if (!it.keepRunningAfterDaily && defUntil > nowMs) return@filter false
         true

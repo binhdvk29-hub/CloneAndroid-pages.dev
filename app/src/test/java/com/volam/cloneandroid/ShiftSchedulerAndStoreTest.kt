@@ -1209,5 +1209,113 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(uiHtml.contains("id=\"btnApplyAll\""))
         assertTrue(uiHtml.contains(".acc-char-link:hover"))
         assertTrue(uiJs.contains("setMaxPerIp") && uiJs.contains("persistCurrentDraftNow") && uiJs.contains("acc-char-link"))
+
+        // SOCKS5 auth bridge + Auto-Pool topology + ipCooldownUntil + fast mail script checks
+        val pSocks = parseProxyInput("103.82.24.174:21610:u1:p1", "socks5")
+        assertEquals("socks5://103.82.24.174:21610", pSocks.proxyUrl)
+        assertEquals("u1", pSocks.username)
+        assertEquals("p1", pSocks.password)
+
+        val autoPools = listOf(
+            ProxyGroup(id = "direct", name = "IP Gốc", maxOnline = 8, autoPool = false),
+            ProxyGroup(id = "px1", name = "PX1", proxyUrl = "socks5://1.1.1.1:1080", maxOnline = 8, autoPool = true),
+            ProxyGroup(id = "px2", name = "PX2", proxyUrl = "socks5://2.2.2.2:1080", maxOnline = 8, autoPool = true)
+        )
+        val manyAccs = (1..24).map { idx ->
+            AccountRecord(
+                id = "a$idx",
+                username = "u$idx",
+                password = "p",
+                role = if (idx == 1) "MAIN" else "CLONE",
+                enabled = true,
+                proxyGroupId = "direct"
+            )
+        }
+        val topo = com.volam.cloneandroid.core.buildEffectiveTopology(
+            accounts = manyAccs,
+            proxyGroups = autoPools,
+            settings = com.volam.cloneandroid.data.AppSettings(maxAccountsPerIp = 8, maxConcurrentTabs = 24)
+        )
+        assertEquals(8, topo.accounts.count { it.proxyGroupId == "direct" })
+        assertEquals(8, topo.accounts.count { it.proxyGroupId == "px1" })
+        assertEquals(8, topo.accounts.count { it.proxyGroupId == "px2" })
+
+        val nowCool = 1_765_600_000_000L
+        val cooledPlan = selectNextAccountsForDynamicQueue(
+            accounts = listOf(bossSlow, bossFast),
+            runningIds = emptySet(),
+            pausedIds = emptySet(),
+            proxyGroups = groups,
+            settings = reloaded.getSettings(),
+            vnDate = vnDate,
+            ipCooldownUntil = mapOf("bf" to (nowCool + 60_000L)),
+            nowMs = nowCool
+        )
+        assertEquals(listOf("bs"), cooledPlan.toStart.map { it.account.id })
+
+        val mailJs = com.volam.cloneandroid.inject.JsScripts.buildCloneSendMailScript("MainHero")
+        assertTrue(mailJs.contains("scanStartAt > 14000"))
+        assertTrue(mailJs.contains("titleTxt.trim().length >= 6"))
+        assertTrue(uiHtml.contains("pxScheme") && uiHtml.contains("pxAutoPool"))
+        assertTrue(uiJs.contains("data-test-px"))
+
+        // Local Socks5BridgeManager RFC 1929 forwarding loopback smoke test
+        val mockUpstream = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val echoServer = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val bridgeMgr = com.volam.cloneandroid.core.Socks5BridgeManager()
+        try {
+            val tUp = Thread {
+                mockUpstream.accept().use { s ->
+                    val inp = s.getInputStream()
+                    val out = s.getOutputStream()
+                    val gr = ByteArray(4); inp.read(gr)
+                    out.write(byteArrayOf(0x05, 0x02)); out.flush()
+                    val v = inp.read(); val ul = inp.read(); val ub = ByteArray(ul); inp.read(ub)
+                    val pl = inp.read(); val pb = ByteArray(pl); inp.read(pb)
+                    val okAuth = (String(ub) == "myu" && String(pb) == "myp")
+                    out.write(byteArrayOf(0x01, if (okAuth) 0x00 else 0x01)); out.flush()
+                    val req = ByteArray(10); inp.read(req)
+                    val dstPort = ((req[8].toInt() and 0xFF) shl 8) or (req[9].toInt() and 0xFF)
+                    java.net.Socket("127.0.0.1", dstPort).use { target ->
+                        out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, (dstPort shr 8).toByte(), dstPort.toByte()))
+                        out.flush()
+                        val b = ByteArray(4); val n = inp.read(b)
+                        target.getOutputStream().write(b, 0, n); target.getOutputStream().flush()
+                        val eb = ByteArray(4); val en = target.getInputStream().read(eb)
+                        out.write(eb, 0, en); out.flush()
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            val tEcho = Thread {
+                echoServer.accept().use { e ->
+                    val buf = ByteArray(4); val n = e.getInputStream().read(buf)
+                    e.getOutputStream().write(buf, 0, n); e.getOutputStream().flush()
+                }
+            }.apply { isDaemon = true; start() }
+
+            val pxGroup = ProxyGroup(id = "test-s5", name = "T", proxyUrl = "socks5://127.0.0.1:${mockUpstream.localPort}", username = "myu", password = "myp")
+            val bridgedUrl = bridgeMgr.ensureBridge(pxGroup)
+            val bridgePort = java.net.URI(bridgedUrl).port
+            java.net.Socket("127.0.0.1", bridgePort).use { c ->
+                c.soTimeout = 5000
+                val cin = c.getInputStream(); val cout = c.getOutputStream()
+                cout.write(byteArrayOf(0x05, 0x01, 0x00)); cout.flush()
+                val g = ByteArray(2); cin.read(g)
+                assertEquals(0x00, g[1].toInt())
+                val ep = echoServer.localPort
+                cout.write(byteArrayOf(0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, ((ep shr 8) and 0xFF).toByte(), (ep and 0xFF).toByte()))
+                cout.flush()
+                val rep = ByteArray(10); cin.read(rep)
+                assertEquals(0x00, rep[1].toInt())
+                cout.write("PING".toByteArray()); cout.flush()
+                val pong = ByteArray(4); val pn = cin.read(pong)
+                assertEquals("PING", String(pong, 0, pn))
+            }
+            tUp.join(2000); tEcho.join(2000)
+        } finally {
+            bridgeMgr.stopAll()
+            try { mockUpstream.close() } catch (_: Throwable) {}
+            try { echoServer.close() } catch (_: Throwable) {}
+        }
     }
 }

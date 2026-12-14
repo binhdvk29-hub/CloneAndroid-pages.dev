@@ -1143,7 +1143,7 @@ function renderAndroidTab(body) {
             <option value="FIXED_SHIFT" ${s.schedulerMode === 'FIXED_SHIFT' ? 'selected' : ''}>Xoay ca cứng theo phút</option>
           </select>
         </div>
-        <div class="form-row"><span class="lbl">Giới hạn IP / Tab / Trễ:</span><input type="number" id="setMaxPerIp" min="1" max="8" value="${s.maxAccountsPerIp ?? 8}" style="width:46px" title="Số tài khoản tối đa chạy cùng lúc trên 1 IP (1–8)" /> /IP · <input type="number" id="setMaxTabs" min="0" max="16" value="${s.maxConcurrentTabs ?? 4}" style="width:52px" /> tab · <input type="number" id="setStagger" min="1000" max="30000" value="${s.staggerLoginMs || 5000}" style="width:66px" /> ms</div>
+        <div class="form-row"><span class="lbl">Giới hạn IP / Tab / Trễ:</span><input type="number" id="setMaxPerIp" min="1" max="8" value="${s.maxAccountsPerIp ?? 8}" style="width:46px" title="Số tài khoản tối đa chạy cùng lúc trên 1 IP (1–8)" /> /IP · <input type="number" id="setMaxTabs" min="0" max="24" value="${s.maxConcurrentTabs ?? 4}" style="width:52px" title="Tổng tab tối đa trên điện thoại (4–8 mượt & tiết kiệm pin, tới 24 khi dùng nhiều Proxy)" /> tab · <input type="number" id="setStagger" min="1000" max="30000" value="${s.staggerLoginMs || 5000}" style="width:66px" /> ms</div>
         <div class="form-row"><span class="lbl">Ca (p) / Làm mới / Giới hạn:</span><input type="number" id="setShiftMin" min="10" max="720" value="${s.shiftDurationMinutes || 90}" style="width:56px" /> / <input type="number" id="setReload" min="30" max="1440" value="${s.softReloadMinutes || 60}" style="width:58px" /> / <input type="number" id="setMaxAccMin" min="15" max="720" value="${s.maxMinutesPerAccount || 120}" style="width:58px" /> p</div>
         <label class="ck"><input type="checkbox" id="setShiftOn" ${s.shiftRotationEnabled !== false ? 'checked' : ''} /> Bật tự Xoay ca khi vượt giới hạn acc / IP</label>
         <label class="ck"><input type="checkbox" id="setShiftEarly" ${s.autoSwitchWhenDailyDone !== false ? 'checked' : ''} /> Đổi ca sớm ngay khi xong hoạt động &amp; đã dồn Thư</label>
@@ -2013,15 +2013,19 @@ document.getElementById('btnRunBulk').onclick = async () => {
   } catch (err) { alert(err.message); }
 };
 
-// Proxy Manager (HTTP / SOCKS5 only on Android)
+// Proxy Manager (HTTP / SOCKS5 + Auto-Pool + Test IP on Android)
 function renderProxyListEdit() {
   document.getElementById('proxyListEdit').innerHTML = (state.proxyGroups || []).map((g) => {
     const desc = g.proxyUrl ? esc(g.proxyUrl) : 'Mạng WiFi / 4G trực tiếp của điện thoại';
+    const badges = [];
+    if (g.autoPool) badges.push('<span class="badge-mini ok">Auto-Pool</span>');
+    if (g.socksBridged) badges.push('<span class="badge-mini info">SOCKS5 Bridge</span>');
+    const errLine = g.lastError ? `<div class="note" style="color:#b71c1c;margin:2px 0 0;">⚠️ ${esc(g.lastError)}</div>` : '';
     return `
       <div class="ip-row" style="margin-bottom:4px;">
-        <div><b>${esc(g.name)}</b> <span class="note">[${esc(g.id)}]</span><div class="note" style="margin:0;">${desc} — Max ${g.maxOnline}/IP</div></div>
-        <div>
-          ${g.id !== 'direct' ? `<button type="button" class="sm danger" data-del-px="${esc(g.id)}">Xóa</button>` : ''}
+        <div><b>${esc(g.name)}</b> <span class="note">[${esc(g.id)}]</span> ${badges.join(' ')}<div class="note" style="margin:0;">${desc} — Max ${g.maxOnline}/IP</div>${errLine}</div>
+        <div style="display:flex;gap:4px;">
+          ${g.id !== 'direct' ? `<button type="button" class="sm" data-test-px="${esc(g.id)}">🧪 Test IP</button><button type="button" class="sm danger" data-del-px="${esc(g.id)}">Xóa</button>` : ''}
         </div>
       </div>
     `;
@@ -2032,16 +2036,35 @@ document.getElementById('btnAddProxy').onclick = async () => {
   try {
     await api('/api/proxies', 'POST', {
       name: document.getElementById('pxName').value.trim(),
+      scheme: document.getElementById('pxScheme')?.value || 'socks5',
       rawProxy: document.getElementById('pxRaw').value.trim(),
-      maxOnline: Number(document.getElementById('pxMax').value || 8)
+      maxOnline: Number(document.getElementById('pxMax').value || 8),
+      autoPool: Boolean(document.getElementById('pxAutoPool')?.checked ?? true)
     });
     document.getElementById('pxName').value = '';
     document.getElementById('pxRaw').value = '';
     renderProxyListEdit();
-    toast('Đã thêm Proxy mới');
+    toast('Đã thêm Proxy mới & bật cầu nối SOCKS5 nếu cần');
   } catch (err) { alert(err.message); }
 };
 document.getElementById('proxyListEdit').addEventListener('click', async (ev) => {
+  const testId = ev.target?.dataset?.testPx;
+  if (testId) {
+    const btn = ev.target;
+    const prevTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '⏳...';
+    try {
+      const r = await api(`/api/proxies/${encodeURIComponent(testId)}/test`, 'POST');
+      toast(`✅ ${r.protocol}: Exit IP ${r.exitIp}${r.colo ? ` (${r.colo})` : ''} · ${r.latencyMs}ms ${r.distinctFromHost ? '(khác IP Gốc)' : '(TRÙNG IP Gốc!)'}`);
+    } catch (err) {
+      alert(`Test Proxy thất bại: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevTxt;
+    }
+    return;
+  }
   const delId = ev.target?.dataset?.delPx;
   if (!delId) return;
   try {

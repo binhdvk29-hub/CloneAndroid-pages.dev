@@ -1180,17 +1180,31 @@ object JsScripts {
   var invNodes = Array.prototype.slice.call(document.querySelectorAll('#nmInv [data-uid]'));
   var invCountBefore = invNodes.length;
   var selected = [];
+  var scanStartAt = Date.now();
 
   for (var i = 0; i < invNodes.length && selected.length < 10; i++) {
+    if (Date.now() - scanStartAt > 14000) break;
     var node = invNodes[i];
     if (isLockedEl(node)) continue;
     var imgEl = node.querySelector('img');
     var imgSrc = imgEl ? (imgEl.getAttribute('src') || '') : '';
-    var titleTxt = node.getAttribute('title') || '';
-    var beforeSel = getSelText();
+    var titleTxt = node.getAttribute('title') || node.getAttribute('aria-label') || node.getAttribute('data-name') || node.getAttribute('data-tip') || '';
+    var nodeTxt = String(node.textContent || '').replace(/\s+/g, ' ').trim();
+    var knownLabel = [titleTxt, nodeTxt].join(' ').trim();
 
+    if (matchCat(knownLabel, imgSrc, node.className, cats)) {
+      node.click();
+      await sleep(35);
+      selected.push({ uid: node.dataset.uid, label: (titleTxt || nodeTxt || imgSrc || node.dataset.uid).slice(0, 60) });
+      continue;
+    }
+    if (titleTxt && titleTxt.trim().length >= 6) {
+      continue;
+    }
+
+    var beforeSel = getSelText();
     node.click();
-    await sleep(70);
+    await sleep(45);
     var afterSel = getSelText();
     var addedLabel = titleTxt || getTipText();
     if (afterSel && afterSel !== beforeSel && afterSel.indexOf('Chưa chọn món nào') < 0) {
@@ -1200,12 +1214,12 @@ object JsScripts {
         addedLabel = afterSel.slice(beforeSel.length).replace(/^[,·\s]+/, '').trim();
       }
     }
-    var combinedLabel = [addedLabel, node.textContent || ''].join(' ').trim();
+    var combinedLabel = [addedLabel, nodeTxt].join(' ').trim();
     if (matchCat(combinedLabel, imgSrc, node.className, cats)) {
       selected.push({ uid: node.dataset.uid, label: (addedLabel || imgSrc || node.dataset.uid).slice(0, 60) });
     } else {
       node.click();
-      await sleep(50);
+      await sleep(30);
     }
   }
 

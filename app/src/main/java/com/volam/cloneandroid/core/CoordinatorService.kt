@@ -92,6 +92,7 @@ class CoordinatorService : Service() {
         private set
     lateinit var updater: GitHubUpdater
         private set
+    val socksBridge = Socks5BridgeManager()
     private var server: LocalDashboardServer? = null
 
     private val workers = ConcurrentHashMap<String, WorkerRuntimeState>()
@@ -129,6 +130,11 @@ class CoordinatorService : Service() {
     private val bossTodayDurationsSec = ArrayList<Int>()
     private var bossStepDebounceJob: Job? = null
     private val towerSlowCooldownUntil = ConcurrentHashMap<String, Long>()
+    private val ipCooldownUntil = ConcurrentHashMap<String, Long>()
+    private val lastKickAlertAt = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var sharedDirectCapHint: Pair<Int, Long>? = null
 
     @Volatile
     private var lastPhaseBanner: String = ""
@@ -142,8 +148,7 @@ class CoordinatorService : Service() {
     @Volatile
     private var tabCounter: Int = 0
 
-    @Volatile
-    private var lastStaggerAt: Long = 0L
+    private val staggerLastByGroup = ConcurrentHashMap<String, Long>()
     private val staggerMutex = Any()
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -278,10 +283,58 @@ class CoordinatorService : Service() {
     private fun runtimeFor(accountId: String): WorkerRuntimeState =
         workers.computeIfAbsent(accountId) { WorkerRuntimeState(accountId = it) }
 
+    fun syncProxies() {
+        socksBridge.syncAll(store.listProxyGroups())
+    }
+
+    fun testProxyGroup(groupId: String): ProxyTestResult {
+        val g = store.listProxyGroups().find { it.id == groupId }
+            ?: throw IllegalArgumentException("Không tìm thấy cấu hình Proxy cho nhóm này.")
+        val hostIp = socksBridge.fetchHostDirectIp()
+        val res = socksBridge.testProxyGroup(g, store.getSettings().gameUrl, hostIp)
+        val distinctTag = if (res.distinctFromHost) "(khác IP Gốc ✅)" else "(TRÙNG IP Gốc ⚠️)"
+        logMsg(null, "🧪 Kiểm tra ${res.protocol} [${g.name}]: Exit IP ${res.exitIp}${if (res.colo.isNotEmpty()) " (${res.colo})" else ""} (${res.latencyMs}ms) $distinctTag", if (res.distinctFromHost) "success" else "warn")
+        return res
+    }
+
+    private fun getMergedProxyGroups(): List<ProxyGroup> {
+        val now = System.currentTimeMillis()
+        val hint = sharedDirectCapHint
+        return store.listProxyGroups().map { g ->
+            if (g.id == "direct") {
+                if (hint != null && now < hint.second) {
+                    val hintCap = hint.first.coerceIn(1, g.maxOnline.coerceIn(1, MAX_ACCOUNTS_PER_IP))
+                    if (hintCap < g.maxOnline) {
+                        g.copy(maxOnline = hintCap, lastError = "IP dùng chung thiết bị khác (tạm chia sẻ $hintCap/8)")
+                    } else g
+                } else g
+            } else {
+                socksBridge.getEffectiveProxyGroup(g)
+            }
+        }
+    }
+
+    private fun getEffectiveTopology(): EffectiveTopology {
+        val accounts = store.listAccounts()
+        val groups = getMergedProxyGroups()
+        val settings = store.getSettings()
+        val runningEff = HashMap<String, String>()
+        val activeStatuses = setOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING", "PAUSED_VISIBLE")
+        for ((id, rt) in workers) {
+            if (rt.effectiveProxyGroupId.isNotEmpty() && rt.status in activeStatuses) {
+                runningEff[id] = rt.effectiveProxyGroupId
+            }
+        }
+        return buildEffectiveTopology(accounts, groups, runningEff, settings)
+    }
+
     fun getRunningAccountsList(): List<AccountRecord> {
         val activeStatuses = setOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING", "PAUSED_VISIBLE")
-        return store.listAccounts().filter { acc ->
+        return getEffectiveTopology().accounts.filter { acc ->
             workers[acc.id]?.status in activeStatuses
+        }.map { acc ->
+            val eff = workers[acc.id]?.effectiveProxyGroupId ?: ""
+            if (eff.isNotEmpty() && eff != acc.proxyGroupId) acc.copy(proxyGroupId = eff) else acc
         }
     }
 
@@ -485,8 +538,35 @@ class CoordinatorService : Service() {
                     rt.status = newStatus
                 }
                 rt.phase = b.getString(SlotProtocol.KEY_PHASE, rt.phase)
+                val nextPhase = rt.phase
                 val err = b.getString(SlotProtocol.KEY_ERROR, "")
-                if (newStatus == "RUNNING") rt.error = "" else if (err.isNotEmpty()) rt.error = err
+                if (newStatus == "RUNNING") {
+                    rt.error = ""
+                    rt.ipFullStreak = 0
+                    rt.kickRecoverStreak = 0
+                } else if (nextPhase != "IP_FULL" && err.isEmpty()) {
+                    rt.error = ""
+                } else if (err.isNotEmpty()) {
+                    rt.error = err
+                }
+                if (nextPhase != "IP_FULL") {
+                    rt.ipFullStreak = 0
+                }
+                if (nextPhase == "KICK_RECOVERING") {
+                    rt.kickRecoverStreak++
+                    if (rt.kickRecoverStreak >= 6) {
+                        rt.actionStatus = "Tranh phiên (#ssHere · thiết bị/cửa sổ khác đang mở acc này)"
+                        val nowK = System.currentTimeMillis()
+                        val lastK = lastKickAlertAt[accId] ?: 0L
+                        if (nowK - lastK >= 60_000L) {
+                            lastKickAlertAt[accId] = nowK
+                            val uName = store.getAccount(accId)?.username ?: accId
+                            logMsg(accId, "⚠️ [$uName] Liên tục bị tranh phiên (#ssHere > 15s) — kiểm tra PC hoặc tab khác đang đăng nhập acc này!", "warn")
+                        }
+                    }
+                } else {
+                    rt.kickRecoverStreak = 0
+                }
                 val ch = b.getString(SlotProtocol.KEY_CHAR_NAME, "")
                 if (ch.isNotEmpty()) onCharNameDetected(accId, ch)
                 val gold = b.getLong(SlotProtocol.KEY_GOLD, 0L)
@@ -496,9 +576,43 @@ class CoordinatorService : Service() {
                 val map = b.getString(SlotProtocol.KEY_MAP_NAME, "")
                 if (map.isNotEmpty()) rt.mapName = map
                 val act = b.getString(SlotProtocol.KEY_ACTION_STATUS, "")
-                if (newStatus != "RUNNING" && act.isNotEmpty()) rt.actionStatus = act
+                if (newStatus != "RUNNING" && rt.kickRecoverStreak < 6 && act.isNotEmpty()) rt.actionStatus = act
                 rt.heapMb = b.getDouble(SlotProtocol.KEY_HEAP_MB, rt.heapMb)
                 rt.autoInstalled = b.getBoolean(SlotProtocol.KEY_AUTO_INSTALLED, rt.autoInstalled)
+                if (nextPhase == "IP_FULL" && schedulerRunning && !rt.finishingOut) {
+                    rt.ipFullStreak++
+                    if (rt.ipFullStreak >= 2) {
+                        rt.finishingOut = true
+                        val accObj = store.getAccount(accId)
+                        val curGrp = rt.effectiveProxyGroupId.ifBlank { accObj?.proxyGroupId ?: "direct" }
+                        val runningList = getRunningAccountsList()
+                        val confirmedInGame = runningList.count { other ->
+                            other.id != accId && other.proxyGroupId.ifBlank { "direct" } == curGrp &&
+                                workers[other.id]?.status in listOf("RUNNING", "TRANSFERRING")
+                        }
+                        val grpObj = getMergedProxyGroups().find { it.id == curGrp }
+                        val maxCap = (grpObj?.maxOnline ?: MAX_ACCOUNTS_PER_IP).coerceIn(1, MAX_ACCOUNTS_PER_IP)
+                        if (curGrp == "direct" && confirmedInGame in 1 until maxCap) {
+                            sharedDirectCapHint = confirmedInGame to (System.currentTimeMillis() + 10 * 60_000L)
+                        }
+                        ipCooldownUntil[accId] = System.currentTimeMillis() + 90_000L
+                        val waitErr = "Tạm chờ 90s do IP đủ 8 phiên (máy này: $confirmedInGame/$maxCap)"
+                        val uName = accObj?.username ?: accId
+                        logMsg(accId, "⚠️ [$uName] Nhóm \"${grpObj?.name ?: curGrp}\" báo đủ 8 phiên (ip_du · máy này đang $confirmedInGame/$maxCap) → tạm nghỉ 90s tiết kiệm pin/RAM!", "warn")
+                        scope.launch {
+                            try {
+                                stopAccount(accId, gracefulLogout = false)
+                                rt.status = "ERROR"
+                                rt.error = waitErr
+                                emitState()
+                                runSchedulerStep()
+                            } finally {
+                                rt.finishingOut = false
+                            }
+                        }
+                        return
+                    }
+                }
                 emitState()
             }
 
@@ -924,14 +1038,18 @@ class CoordinatorService : Service() {
         maxTabsOverride: Int? = null,
         mailSweepOnly: Boolean = false
     ) {
-        val acc = store.getAccount(accountId) ?: throw IllegalArgumentException("Không tìm thấy tài khoản")
+        val topoInit = getEffectiveTopology()
+        val acc = topoInit.accounts.find { it.id == accountId } ?: throw IllegalArgumentException("Không tìm thấy tài khoản")
         val rt = runtimeFor(accountId)
         rt.manualPaused = false
         manualPausedIds.remove(accountId)
+        ipCooldownUntil.remove(accountId)
+        rt.ipFullStreak = 0
+        rt.kickRecoverStreak = 0
         if (rt.status in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING")) return
 
         val settings = store.getSettings()
-        val guard = canStartAccountOnIp(acc, getRunningAccountsList(), store.listProxyGroups(), settings)
+        val guard = canStartAccountOnIp(acc, getRunningAccountsList(), topoInit.proxyGroups, settings)
         if (!guard.allowed) {
             rt.status = "ERROR"
             rt.error = guard.reason
@@ -960,6 +1078,7 @@ class CoordinatorService : Service() {
         rt.status = "STARTING"
         rt.phase = "QUEUED"
         rt.error = ""
+        rt.effectiveProxyGroupId = acc.proxyGroupId.ifBlank { "direct" }
         rt.finishingOut = false
         rt.mailSweepOnly = mailSweepOnly
         rt.dhbDoneSeenAt = 0L
@@ -975,15 +1094,17 @@ class CoordinatorService : Service() {
         rt.lastTowerMetricPersistAt = 0L
         emitState()
 
+        val initialGroupKey = acc.proxyGroupId.ifBlank { "direct" }
         scope.launch {
             if (!bypassStagger) {
                 val waitMs: Long
                 val delayStep = settings.staggerLoginMs.toLong().coerceAtLeast(1000L)
                 synchronized(staggerMutex) {
                     val now = System.currentTimeMillis()
-                    val scheduled = maxOf(now, lastStaggerAt + delayStep)
+                    val prevAt = staggerLastByGroup[initialGroupKey] ?: 0L
+                    val scheduled = maxOf(now, prevAt + delayStep)
                     waitMs = (scheduled - now).coerceAtLeast(0L)
-                    lastStaggerAt = scheduled
+                    staggerLastByGroup[initialGroupKey] = scheduled
                 }
                 if (waitMs > 0L) delay(waitMs)
             }
@@ -992,24 +1113,33 @@ class CoordinatorService : Service() {
                 return@launch
             }
 
-            val freshAcc = store.getAccount(accountId) ?: return@launch
+            val topoNow = getEffectiveTopology()
+            val freshAcc = topoNow.accounts.find { it.id == accountId } ?: return@launch
             val freshSettings = store.getSettings()
             val reGuard = canStartAccountOnIp(
                 freshAcc,
                 getRunningAccountsList().filter { it.id != accountId },
-                store.listProxyGroups(),
+                topoNow.proxyGroups,
                 freshSettings
             )
             if (!reGuard.allowed || (maxTabs > 0 && getRunningAccountsList().count { it.id != accountId } >= maxTabs)) {
                 rt.status = "STOPPED"
                 rt.phase = "OFFLINE"
+                rt.effectiveProxyGroupId = ""
                 emitState()
                 return@launch
             }
 
             val useMultiProfile = isMultiProfileEnabled(freshSettings)
-            val pg = store.listProxyGroups().find { it.id == freshAcc.proxyGroupId }
-            val proxyGrpId = pg?.id ?: "direct"
+            val rawPg = store.listProxyGroups().find { it.id == freshAcc.proxyGroupId }
+            if (rawPg != null && rawPg.id != "direct" && rawPg.proxyUrl.isNotBlank()) {
+                try {
+                    socksBridge.ensureBridge(rawPg)
+                } catch (_: Throwable) {}
+            }
+            val pg = rawPg?.let { socksBridge.getEffectiveProxyGroup(it) }
+            val proxyGrpId = pg?.id ?: freshAcc.proxyGroupId.ifBlank { "direct" }
+            rt.effectiveProxyGroupId = proxyGrpId
 
             val slotIdx = try {
                 if (rt.slotIndex in 1..MAX_ACCOUNTS_PER_IP) {
@@ -1144,6 +1274,9 @@ class CoordinatorService : Service() {
         rt.slotIndex = 0
         rt.status = "STOPPED"
         rt.phase = "OFFLINE"
+        rt.effectiveProxyGroupId = ""
+        rt.ipFullStreak = 0
+        rt.kickRecoverStreak = 0
         rt.autoInstalled = false
         rt.heapMb = 0.0
         val stopLog = when {
@@ -1160,7 +1293,9 @@ class CoordinatorService : Service() {
         val acc = store.getAccount(accountId) ?: throw IllegalArgumentException("Không tìm thấy tài khoản")
         val rt = runtimeFor(accountId)
         val wasRunning = rt.status in listOf("LOGGING_IN", "RUNNING", "TRANSFERRING")
+        val prevEffectiveGroupId = rt.effectiveProxyGroupId
 
+        rt.launchGen++
         rt.status = "PAUSED_VISIBLE"
         rt.phase = "VISIBLE_INSPECT"
         rt.error = ""
@@ -1203,7 +1338,16 @@ class CoordinatorService : Service() {
         emitState()
 
         val settings = store.getSettings()
-        val pg = store.listProxyGroups().find { it.id == acc.proxyGroupId }
+        val topoInspect = getEffectiveTopology()
+        val effInspectAcc = topoInspect.accounts.find { it.id == accountId } ?: acc
+        val chosenGroupId = prevEffectiveGroupId.ifBlank { effInspectAcc.proxyGroupId.ifBlank { "direct" } }
+        val rawPg = store.listProxyGroups().find { it.id == chosenGroupId }
+        if (rawPg != null && rawPg.id != "direct" && rawPg.proxyUrl.isNotBlank()) {
+            try { socksBridge.ensureBridge(rawPg) } catch (_: Throwable) {}
+        }
+        val pg = rawPg?.let { socksBridge.getEffectiveProxyGroup(it) }
+        rt.effectiveProxyGroupId = pg?.id ?: chosenGroupId
+        emitState()
 
         val intent = Intent(this, InspectActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1245,6 +1389,7 @@ class CoordinatorService : Service() {
                     } catch (_: Exception) {}
                 }, 900L)
             } else {
+                rt.effectiveProxyGroupId = ""
                 logMsg(accountId, "Đã đóng màn hình Xem")
                 emitState()
             }
@@ -1281,7 +1426,9 @@ class CoordinatorService : Service() {
             }
         }
         if (rt.status in listOf("STOPPED", "ERROR")) {
-            val guard = canStartAccountOnIp(acc, getRunningAccountsList(), store.listProxyGroups(), store.getSettings())
+            val topoScan = getEffectiveTopology()
+            val effScanAcc = topoScan.accounts.find { it.id == acc.id } ?: acc
+            val guard = canStartAccountOnIp(effScanAcc, getRunningAccountsList(), topoScan.proxyGroups, store.getSettings())
             if (!guard.allowed) {
                 return JSONObject().put("blocked", true).put("reason", guard.reason)
             }
@@ -1452,9 +1599,11 @@ class CoordinatorService : Service() {
         }
         schedulerRunning = true
         acquireWakeLocks()
+        socksBridge.syncAll(store.listProxyGroups())
         val settings = store.getSettings()
         if (settings.schedulerMode == "FIXED_SHIFT") {
-            val plan = buildShiftPlan(store.listAccounts(), store.listProxyGroups(), settings)
+            val topoPlan = getEffectiveTopology()
+            val plan = buildShiftPlan(topoPlan.accounts, topoPlan.proxyGroups, settings)
             for ((groupId, gp) in plan.entries) {
                 if (gp.shifts.isEmpty()) continue
                 val st = shiftState.computeIfAbsent(groupId) { 0 to System.currentTimeMillis() }
@@ -1479,7 +1628,8 @@ class CoordinatorService : Service() {
 
     suspend fun rotateProxyGroupShift(groupId: String) {
         val settings = store.getSettings()
-        val plan = buildShiftPlan(store.listAccounts(), store.listProxyGroups(), settings)
+        val topoRot = getEffectiveTopology()
+        val plan = buildShiftPlan(topoRot.accounts, topoRot.proxyGroups, settings)
         val gp = plan[groupId] ?: throw IllegalArgumentException("Không tìm thấy nhóm IP")
         if (gp.shifts.size <= 1) throw IllegalArgumentException("Nhóm IP này chỉ có 1 ca, không cần xoay ca.")
 
@@ -1525,6 +1675,10 @@ class CoordinatorService : Service() {
             killSlotProcess(sc.slotIndex)
         }
         slotConns.clear()
+        ipCooldownUntil.clear()
+        staggerLastByGroup.clear()
+        sharedDirectCapHint = null
+        socksBridge.stopAll()
         releaseWakeLocks()
         System.gc()
         emitState()
@@ -1534,7 +1688,7 @@ class CoordinatorService : Service() {
         if (watchdogBusy) return
         watchdogBusy = true
         try {
-            // Check periodic mail transfer on running accounts (settled >= 30s)
+            // Non-blocking periodic mail transfer so a single mail scan never stalls scheduler/login polling
             val now = System.currentTimeMillis()
             for (acc in store.listAccounts()) {
                 val rt = workers[acc.id] ?: continue
@@ -1544,7 +1698,9 @@ class CoordinatorService : Service() {
                     val intervalMs = acc.transferConfig.intervalMinutes.coerceAtLeast(10) * 60_000L
                     val due = rt.lastTransferAt == null || (now - rt.lastTransferAt!!) >= intervalMs
                     if (due) {
-                        runTransferForAccount(acc.id)
+                        scope.launch {
+                            try { runTransferForAccount(acc.id) } catch (_: Throwable) {}
+                        }
                     }
                 }
             }
@@ -1568,8 +1724,9 @@ class CoordinatorService : Service() {
 
     private suspend fun runSchedulerStep() {
         val settings = store.getSettings()
-        val accounts = store.listAccounts()
-        val proxyGroups = store.listProxyGroups()
+        val topo = getEffectiveTopology()
+        val accounts = topo.accounts
+        val proxyGroups = topo.proxyGroups
         val vnClock = getVnClock()
         val bossWin = if (settings.bossHkSchedulerEnabled) {
             getBossHkWindow(prepMinutes = settings.bossHkPrepMinutes, durationMinutes = BOSS_HK_DURATION_MIN)
@@ -1911,18 +2068,20 @@ class CoordinatorService : Service() {
             }
         }
 
-        val pausedIdsNow = getPausedIdsSet()
+                val pausedIdsNow = getPausedIdsSet()
         val runningIdsNow = getRunningAccountsList().filter { !pausedIdsNow.contains(it.id) }.map { it.id }.toSet()
+        val topoNext = getEffectiveTopology()
         val nextPlan = selectNextAccountsForDynamicQueue(
-            accounts = store.listAccounts(),
+            accounts = topoNext.accounts,
             runningIds = runningIdsNow,
             pausedIds = pausedIdsNow,
             manualPausedIds = getManualPausedIdsSet(),
-            proxyGroups = proxyGroups,
+            proxyGroups = topoNext.proxyGroups,
             settings = settings,
             vnDate = vnClock.vnDate,
             pendingMainMailSweep = pendingMainMailSweep,
-            towerSlowCooldownUntil = towerSlowCooldownUntil
+            towerSlowCooldownUntil = towerSlowCooldownUntil,
+            ipCooldownUntil = ipCooldownUntil
         )
         for (item in nextPlan.toStart) {
             if (item.mailSweepOnly) pendingMainMailSweep = false
@@ -2048,8 +2207,10 @@ class CoordinatorService : Service() {
     }
 
     fun getDashboardSnapshot(): JSONObject {
-        val accounts = store.listAccounts()
-        val proxyGroups = store.listProxyGroups()
+        val rawAccounts = store.listAccounts()
+        val topo = getEffectiveTopology()
+        val accounts = topo.accounts
+        val proxyGroups = topo.proxyGroups
         val settings = store.getSettings()
         val plan = buildShiftPlan(accounts, proxyGroups, settings)
         val vnClock = getVnClock()
@@ -2060,8 +2221,12 @@ class CoordinatorService : Service() {
         val bossEval = computeBossSpeedEvaluation(accounts)
 
         val enrichedAccs = JSONArray()
-        for (acc in accounts) {
-            val rt = runtimeFor(acc.id)
+        for (rawAcc in rawAccounts) {
+            val acc = accounts.find { it.id == rawAcc.id } ?: rawAcc
+            val rt = runtimeFor(rawAcc.id)
+            val effGroupId = rt.effectiveProxyGroupId.ifBlank { topo.effectiveGroupByAccountId[rawAcc.id] ?: acc.proxyGroupId.ifBlank { "direct" } }
+            val effGroupObj = proxyGroups.find { it.id == effGroupId }
+            val effProxyName = effGroupObj?.name ?: topo.effectiveProxyNameByAccountId[rawAcc.id] ?: ""
             val waitingFor = if (rt.status == "RUNNING") {
                 evaluateAccountFarmDone(acc, rt, settings, vnClock.vnDate, deferTower = deferTowerSnap).waitingFor
             } else {
@@ -2088,7 +2253,9 @@ class CoordinatorService : Service() {
                 rt.error.isNotBlank() -> "❌ ${rt.error}"
                 else -> ""
             }
-            val accJson = acc.toJson(maskPassword = true)
+            val accJson = rawAcc.toJson(maskPassword = true)
+            accJson.put("effectiveProxyGroupId", effGroupId)
+            accJson.put("effectiveProxyName", effProxyName)
             accJson.put("towerSpeedEval", towerEval.byAccountId[acc.id]?.toJson() ?: JSONObject.NULL)
             accJson.put("bossSpeedEval", bossEval.byAccountId[acc.id]?.toJson() ?: JSONObject.NULL)
             accJson.put("auditMetrics", JSONObject().apply {
@@ -2129,8 +2296,9 @@ class CoordinatorService : Service() {
         for ((groupId, gp) in plan.entries) {
             val st = shiftState[groupId] ?: (0 to null)
             val onlineCount = accounts.count { a ->
-                val stRt = workers[a.id]?.status
-                a.proxyGroupId.ifBlank { "direct" } == groupId && stRt in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING")
+                val curRt = workers[a.id]
+                val curPid = curRt?.effectiveProxyGroupId?.ifBlank { null } ?: a.proxyGroupId.ifBlank { "direct" }
+                curPid == groupId && curRt?.status in listOf("STARTING", "LOGGING_IN", "RUNNING", "TRANSFERRING", "PAUSED_VISIBLE")
             }
             shiftSummary.put(JSONObject().apply {
                 put("groupId", groupId)
@@ -2370,6 +2538,7 @@ class CoordinatorService : Service() {
         instance = null
         try { unregisterReceiver(inspectClosedReceiver) } catch (_: Throwable) {}
         mainHandler.removeCallbacksAndMessages(null)
+        socksBridge.stopAll()
         server?.stop()
         server = null
         releaseWakeLocks()

@@ -635,11 +635,15 @@
     <div id="proxyListEdit" style="margin-bottom:10px;"></div>
     <fieldset><legend>Thêm Proxy HTTP / SOCKS5</legend>
       <div class="grid-3">
-        <div class="field"><label>Tên gợi nhớ</label><input type="text" id="pxName" placeholder="VD: Proxy VN #1" /></div>
-        <div class="field"><label>Chuỗi Proxy (socks5://..., ip:port:user:pass)</label><input type="text" id="pxRaw" placeholder="103.1.2.3:8080:user:pass" /></div>
-        <div class="field"><label>Giới hạn acc/IP (1-8)</label><input type="number" id="pxMax" value="8" min="1" max="8" /></div>
+        <div class="field"><label>Tên gợi nhớ</label><input type="text" id="pxName" placeholder="VD: Proxy HK #1" /></div>
+        <div class="field"><label>Giao thức (khi nhập ip:port:u:p)</label><select id="pxScheme"><option value="socks5">SOCKS5 (khuyên dùng)</option><option value="http">HTTP / HTTPS</option></select></div>
+        <div class="field"><label>Chuỗi Proxy (ip:port:user:pass hoặc socks5://...)</label><input type="text" id="pxRaw" placeholder="103.1.2.3:21610:user:pass" /></div>
       </div>
-      <button class="primary sm" id="btnAddProxy">＋ Thêm Proxy</button>
+      <div class="grid-3" style="margin-top:6px;">
+        <div class="field"><label>Giới hạn acc/IP (1-8)</label><input type="number" id="pxMax" value="8" min="1" max="8" /></div>
+        <div class="field" style="grid-column:span 2;display:flex;align-items:flex-end;padding-bottom:4px;"><label class="ck"><input type="checkbox" id="pxAutoPool" checked /> Tự chia tải Auto-Pool (tự động đẩy acc dư từ IP Gốc sang Proxy này)</label></div>
+      </div>
+      <button class="primary sm" id="btnAddProxy" style="margin-top:6px;">＋ Thêm Proxy</button>
     </fieldset>
   </div>
   <div class="dlg-foot">

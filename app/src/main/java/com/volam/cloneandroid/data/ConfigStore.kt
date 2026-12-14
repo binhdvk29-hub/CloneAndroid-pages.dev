@@ -110,13 +110,15 @@ class ConfigStore(private val dataDir: File) {
         val rawId = input.optString("id", "").trim()
         val id = rawId.ifBlank { java.util.UUID.randomUUID().toString() }
         val isDirect = id == "direct"
+        val schemeHint = input.optString("scheme", "http").trim().ifBlank { "http" }
         val parsed = if (isDirect) {
             ParsedProxy("", "", "")
         } else {
             val rawPx = input.optString("proxyUrl", "").ifBlank { input.optString("rawProxy", "") }
-            parseProxyInput(rawPx)
+            parseProxyInput(rawPx, schemeHint)
         }
         val maxOnline = input.optInt("maxOnline", MAX_ACCOUNTS_PER_IP).coerceIn(1, MAX_ACCOUNTS_PER_IP)
+        val autoPool = !isDirect && input.optBoolean("autoPool", true)
         val record = ProxyGroup(
             id = id,
             name = input.optString("name", if (isDirect) "IP Gốc (WiFi / 4G)" else parsed.proxyUrl.ifBlank { id }).trim(),
@@ -124,6 +126,7 @@ class ConfigStore(private val dataDir: File) {
             username = if (input.has("username")) input.optString("username", "").trim() else parsed.username,
             password = if (input.has("password")) input.optString("password", "") else parsed.password,
             maxOnline = maxOnline,
+            autoPool = autoPool,
             notes = input.optString("notes", "").trim()
         )
         val idx = proxyGroups.indexOfFirst { it.id == id }

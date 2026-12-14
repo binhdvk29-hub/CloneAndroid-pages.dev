@@ -561,7 +561,10 @@ data class ProxyGroup(
     val username: String = "",
     val password: String = "",
     val maxOnline: Int = MAX_ACCOUNTS_PER_IP,
-    val notes: String = ""
+    val autoPool: Boolean = false,
+    val notes: String = "",
+    val socksBridged: Boolean = false,
+    val lastError: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -570,7 +573,10 @@ data class ProxyGroup(
         put("username", username)
         put("password", password)
         put("maxOnline", maxOnline)
+        put("autoPool", autoPool)
         put("notes", notes)
+        put("socksBridged", socksBridged)
+        put("lastError", lastError)
     }
 
     companion object {
@@ -581,6 +587,7 @@ data class ProxyGroup(
             username = "",
             password = "",
             maxOnline = MAX_ACCOUNTS_PER_IP,
+            autoPool = false,
             notes = "Mạng trực tiếp của máy Android (tối đa 8 acc online cùng lúc / IP)."
         )
 
@@ -593,6 +600,7 @@ data class ProxyGroup(
                 username = obj.optString("username", "").trim(),
                 password = obj.optString("password", ""),
                 maxOnline = obj.optInt("maxOnline", MAX_ACCOUNTS_PER_IP).coerceIn(1, MAX_ACCOUNTS_PER_IP),
+                autoPool = id != "direct" && obj.optBoolean("autoPool", false),
                 notes = obj.optString("notes", "").trim()
             )
         }
@@ -666,7 +674,7 @@ data class AppSettings(
             blockHeavyAssets = if (patch.has("blockHeavyAssets")) patch.optBoolean("blockHeavyAssets", blockHeavyAssets) else blockHeavyAssets,
             disableCanvasRender = if (patch.has("disableCanvasRender")) patch.optBoolean("disableCanvasRender", disableCanvasRender) else disableCanvasRender,
             lowRamMode = if (patch.has("lowRamMode")) patch.optBoolean("lowRamMode", lowRamMode) else lowRamMode,
-            maxConcurrentTabs = (if (patch.has("maxConcurrentTabs")) patch.optInt("maxConcurrentTabs", maxConcurrentTabs) else maxConcurrentTabs).coerceIn(0, 16),
+            maxConcurrentTabs = (if (patch.has("maxConcurrentTabs")) patch.optInt("maxConcurrentTabs", maxConcurrentTabs) else maxConcurrentTabs).coerceIn(0, 24),
             fpsHeadlessMs = (if (patch.has("fpsHeadlessMs")) patch.optInt("fpsHeadlessMs", fpsHeadlessMs) else fpsHeadlessMs).coerceIn(50, 500),
             staggerLoginMs = (if (patch.has("staggerLoginMs")) patch.optInt("staggerLoginMs", staggerLoginMs) else staggerLoginMs).coerceIn(1000, 30000),
             softReloadMinutes = (if (patch.has("softReloadMinutes")) patch.optInt("softReloadMinutes", softReloadMinutes) else softReloadMinutes).coerceIn(30, 1440),
@@ -733,7 +741,10 @@ data class WorkerRuntimeState(
     var towerLiveFpm: Double = -1.0,
     var towerSampleReady: Boolean = false,
     var lastTowerMetricPersistAt: Long = 0L,
-    var lastRunMeterAt: Long = 0L
+    var lastRunMeterAt: Long = 0L,
+    var effectiveProxyGroupId: String = "",
+    var ipFullStreak: Int = 0,
+    var kickRecoverStreak: Int = 0
 )
 
 data class LogEntry(
@@ -836,25 +847,31 @@ fun normalizeDoiNguyenLieu(list: List<String>): List<String> {
     return out
 }
 
-fun parseProxyInput(raw: String?): ParsedProxy {
+fun parseProxyInput(raw: String?, schemeHint: String = "http"): ParsedProxy {
     val s = (raw ?: "").trim()
     if (s.isEmpty()) return ParsedProxy("", "", "")
+    val defScheme = when (schemeHint.trim().lowercase()) {
+        "socks5" -> "socks5"
+        "socks4" -> "socks4"
+        "https" -> "https"
+        else -> "http"
+    }
 
     if (!s.contains("://")) {
         val parts = s.split(':')
         if (parts.size >= 4 && parts[1].trim().matches(Regex("^\\d+$"))) {
             return ParsedProxy(
-                proxyUrl = "http://${parts[0].trim()}:${parts[1].trim()}",
+                proxyUrl = "$defScheme://${parts[0].trim()}:${parts[1].trim()}",
                 username = parts[2].trim(),
                 password = parts.drop(3).joinToString(":").trim()
             )
         }
         if (parts.size == 2 && parts[1].trim().matches(Regex("^\\d+$"))) {
-            return ParsedProxy("http://${parts[0].trim()}:${parts[1].trim()}", "", "")
+            return ParsedProxy("$defScheme://${parts[0].trim()}:${parts[1].trim()}", "", "")
         }
     }
 
-    val withScheme = if (s.contains("://")) s else "http://$s"
+    val withScheme = if (s.contains("://")) s else "$defScheme://$s"
     val uri = try {
         java.net.URI(withScheme)
     } catch (err: Exception) {

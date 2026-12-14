@@ -671,7 +671,7 @@ open class BaseSlotWorkerService : Service() {
 
         val isMain = sess.role == "MAIN"
         if (isMain) {
-            evalAsyncJs(sess, JsScripts.buildMainClaimMailScript(), 12_000L) { claimWrap ->
+            evalAsyncJs(sess, JsScripts.buildMainClaimMailScript(), 25_000L) { claimWrap ->
                 val claimRes = claimWrap?.optJSONObject("result")
                 val claimed = claimRes?.optInt("claimed", 0) ?: 0
                 if (targetMainChar.isEmpty()) {
@@ -722,7 +722,7 @@ open class BaseSlotWorkerService : Service() {
             categories = tc.categories,
             note = "Android Funnel - ${sess.username}"
         )
-        evalAsyncJs(sess, script, 15_000L) { wrap ->
+        evalAsyncJs(sess, script, 35_000L) { wrap ->
             val res = wrap?.optJSONObject("result")
             if (res == null || !res.optBoolean("ok", false)) {
                 sess.transferBusy = false
@@ -786,7 +786,7 @@ open class BaseSlotWorkerService : Service() {
             })
             return
         }
-        evalAsyncJs(sess, JsScripts.buildMainClaimMailScript(), 12_000L) { wrap ->
+        evalAsyncJs(sess, JsScripts.buildMainClaimMailScript(), 25_000L) { wrap ->
             val res = wrap?.optJSONObject("result") ?: JSONObject("""{"ok":false,"claimed":0}""")
             sendEvent(SlotProtocol.EVT_CLAIM_RESULT, Bundle().apply {
                 putString(SlotProtocol.KEY_REQUEST_ID, reqId)

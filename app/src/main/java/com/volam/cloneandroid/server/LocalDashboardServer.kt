@@ -294,9 +294,19 @@ class LocalDashboardServer(
         // Proxies
         if (method == "POST" && p == "/api/proxies") {
             val rec = store.upsertProxyGroup(body)
+            coordinator.syncProxies()
             broadcastSse("state", coordinator.getDashboardSnapshot().toString())
             sendJson(out, 200, JSONObject().put("ok", true).put("proxyGroup", rec.toJson()))
             return
+        }
+        Regex("^/api/proxies/([^/]+)/test$").matchEntire(p)?.let { m ->
+            if (method == "POST") {
+                val gid = URLDecoder.decode(m.groupValues[1], "UTF-8")
+                val testRes = coordinator.testProxyGroup(gid)
+                broadcastSse("state", coordinator.getDashboardSnapshot().toString())
+                sendJson(out, 200, testRes.toJson())
+                return
+            }
         }
         Regex("^/api/proxies/([^/]+)/rotate$").matchEntire(p)?.let { m ->
             if (method == "POST") {
@@ -310,6 +320,7 @@ class LocalDashboardServer(
             if (method == "DELETE") {
                 val gid = URLDecoder.decode(m.groupValues[1], "UTF-8")
                 store.deleteProxyGroup(gid)
+                coordinator.syncProxies()
                 broadcastSse("state", coordinator.getDashboardSnapshot().toString())
                 sendJson(out, 200, JSONObject().put("ok", true))
                 return
