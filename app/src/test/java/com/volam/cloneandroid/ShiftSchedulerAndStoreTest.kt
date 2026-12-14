@@ -1205,5 +1205,9 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(uiJs.contains("dot: 'b', cls: 'st-b'") && uiJs.contains("dot: 'r', cls: 'st-r', label: 'đang vào game"))
         assertTrue(tpl.contains("readGuildMembershipStatus"))
         assertTrue(tpl.contains("notInGuild"))
+        assertTrue(!uiHtml.contains("id=\"btnApply\""))
+        assertTrue(uiHtml.contains("id=\"btnApplyAll\""))
+        assertTrue(uiHtml.contains(".acc-char-link:hover"))
+        assertTrue(uiJs.contains("setMaxPerIp") && uiJs.contains("persistCurrentDraftNow") && uiJs.contains("acc-char-link"))
     }
 }
