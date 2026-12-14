@@ -1139,6 +1139,10 @@ class ShiftSchedulerAndStoreTest {
         val tpl = listOf(File("app/src/main/assets/js/autopilot-template.js"), File("src/main/assets/js/autopilot-template.js")).first { it.exists() }.readText(Charsets.UTF_8)
         assertTrue(uiJs.contains("buildSmartTgdAlertHtml"))
         assertTrue(uiJs.contains("Sổ Kiểm Toán Nông Dân"))
+        assertTrue(uiJs.contains("auditTableWrap"))
+        assertTrue(uiJs.contains("auditResizer"))
+        assertTrue(uiJs.contains("vlm_audit_box_h_v1"))
+        assertTrue(uiJs.contains("toggle-audit-expand"))
         assertTrue(tpl.contains("evaluateSmartTgdPolicy"))
     }
 }
