@@ -201,6 +201,25 @@ class ConfigStore(private val dataDir: File) {
         acc
     }
 
+    fun updateAccountSect(accountId: String, sectShort: String = "", sectName: String = "", mainSkill: String = ""): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accountId }
+        if (idx < 0) return@synchronized false
+        val cur = accounts[idx]
+        val nextShort = sectShort.trim()
+        val nextSect = sectName.trim()
+        val nextSkill = mainSkill.trim()
+        if (nextShort.isEmpty() && nextSect.isEmpty() && nextSkill.isEmpty()) return@synchronized false
+        val updated = cur.copy(
+            sectShort = if (nextShort.isNotEmpty()) nextShort else cur.sectShort,
+            sectName = if (nextSect.isNotEmpty()) nextSect else cur.sectName,
+            mainSkill = if (nextSkill.isNotEmpty()) nextSkill else cur.mainSkill
+        )
+        if (updated == cur) return@synchronized false
+        accounts[idx] = updated
+        saveLocked()
+        true
+    }
+
     data class BulkImportResult(
         val added: List<AccountRecord>,
         val skipped: List<String>,

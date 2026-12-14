@@ -1060,4 +1060,39 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(uiJs.contains("id=\"fServer\""))
         assertTrue(uiJs.contains("KNB dồn 1 ngày"))
     }
+
+    @Test
+    fun sectAbbreviation_andResizableDraggableUiHooks() {
+        val dir = tempFolder.newFolder("android_sect_ui")
+        val store = ConfigStore(dir)
+        store.load()
+        val acc = store.upsertAccount(
+            JSONObject()
+                .put("username", "tn_and1")
+                .put("password", "123")
+                .put("role", "CLONE")
+        )
+        assertTrue(store.updateAccountSect(acc.id, sectShort = "TN-VLK", sectName = "Thiên Nhẫn", mainSkill = "Vân Long Kích"))
+        val reloaded = ConfigStore(dir).apply { load() }
+        val rAcc = reloaded.getAccount(acc.id)!!
+        assertEquals("TN-VLK", rAcc.sectShort)
+        assertEquals("Thiên Nhẫn", rAcc.sectName)
+        assertEquals("Vân Long Kích", rAcc.mainSkill)
+        assertEquals("TN-VLK", rAcc.toJson(maskPassword = true).optString("sectShort"))
+
+        val tplFile = listOf(File("app/src/main/assets/js/autopilot-template.js"), File("src/main/assets/js/autopilot-template.js")).first { it.exists() }
+        val uiHtmlFile = listOf(File("app/src/main/assets/ui/index.html"), File("src/main/assets/ui/index.html")).first { it.exists() }
+        val uiJsFile = listOf(File("app/src/main/assets/ui/app.js"), File("src/main/assets/ui/app.js")).first { it.exists() }
+        val tpl = tplFile.readText(Charsets.UTF_8)
+        val uiHtml = uiHtmlFile.readText(Charsets.UTF_8)
+        val uiJs = uiJsFile.readText(Charsets.UTF_8)
+        assertTrue(tpl.contains("formatSectSkillAbbr"))
+        assertTrue(tpl.contains("detectSectAndMainSkill"))
+        assertTrue(uiHtml.contains("class=\"col-resizer\""))
+        assertTrue(uiHtml.contains("id=\"splitBar\""))
+        assertTrue(uiHtml.contains(".tag-sect"))
+        assertTrue(uiJs.contains("vlm_col_widths_v1"))
+        assertTrue(uiJs.contains("vlm_split_top_ratio_v1"))
+        assertTrue(uiJs.contains("initRowPointerReorder"))
+    }
 }

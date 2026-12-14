@@ -592,6 +592,15 @@ class CoordinatorService : Service() {
                         logMsg(accountId, "🔧 [${accTel.username}] Đồng bộ lại HĐ ngày từ server: còn [${incReasons.joinToString(", ")}] (gỡ Xong ngày ảo)!", "warn")
                     }
                 }
+                val nextShort = d.optString("sectShort", "").trim()
+                val nextSect = d.optString("sectName", "").trim()
+                val nextSkill = d.optString("mainSkill", "").trim()
+                if (nextShort.isNotEmpty()) rt.sectShort = nextShort
+                if (nextSect.isNotEmpty()) rt.sectName = nextSect
+                if (nextSkill.isNotEmpty()) rt.mainSkill = nextSkill
+                if (nextShort.isNotEmpty() || nextSect.isNotEmpty() || nextSkill.isNotEmpty()) {
+                    store.updateAccountSect(accountId, nextShort, nextSect, nextSkill)
+                }
                 if (accTel != null && d.has("inGameAutoTgd") && !d.isNull("inGameAutoTgd") && !accTel.autoConfig.theGiaoDichPendingPush) {
                     store.syncInGameAutoTgd(accountId, d.optBoolean("inGameAutoTgd", false))
                 }
@@ -1955,6 +1964,9 @@ class CoordinatorService : Service() {
                 put("error", rt.error)
                 put("slotIndex", rt.slotIndex)
                 put("charName", rt.charName.ifBlank { acc.charName })
+                put("sectShort", rt.sectShort.ifBlank { acc.sectShort })
+                put("sectName", rt.sectName.ifBlank { acc.sectName })
+                put("mainSkill", rt.mainSkill.ifBlank { acc.mainSkill })
                 put("gold", rt.gold)
                 put("knb", rt.knb)
                 put("mapName", rt.mapName)

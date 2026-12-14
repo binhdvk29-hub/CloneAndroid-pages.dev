@@ -407,6 +407,9 @@ data class AccountRecord(
     val username: String,
     val password: String,
     val charName: String = "",
+    val sectShort: String = "",
+    val sectName: String = "",
+    val mainSkill: String = "",
     val role: String = "CLONE",
     val mainAccountId: String = "",
     val proxyGroupId: String = "direct",
@@ -425,6 +428,9 @@ data class AccountRecord(
         put("password", if (maskPassword) (if (password.isNotEmpty()) "••••••" else "") else password)
         put("hasPassword", password.isNotEmpty())
         put("charName", charName)
+        put("sectShort", sectShort)
+        put("sectName", sectName)
+        put("mainSkill", mainSkill)
         put("role", role)
         put("mainAccountId", mainAccountId)
         put("proxyGroupId", proxyGroupId)
@@ -454,6 +460,9 @@ data class AccountRecord(
                 username = obj.optString("username", existing?.username ?: "").trim(),
                 password = obj.optString("password", existing?.password ?: ""),
                 charName = obj.optString("charName", existing?.charName ?: "").trim(),
+                sectShort = obj.optString("sectShort", existing?.sectShort ?: "").trim(),
+                sectName = obj.optString("sectName", existing?.sectName ?: "").trim(),
+                mainSkill = obj.optString("mainSkill", existing?.mainSkill ?: "").trim(),
                 role = role,
                 mainAccountId = obj.optString("mainAccountId", existing?.mainAccountId ?: "").trim(),
                 proxyGroupId = obj.optString("proxyGroupId", existing?.proxyGroupId ?: "direct").trim().ifBlank { "direct" },
@@ -620,6 +629,9 @@ data class WorkerRuntimeState(
     var phase: String = "OFFLINE",
     var error: String = "",
     var charName: String = "",
+    var sectShort: String = "",
+    var sectName: String = "",
+    var mainSkill: String = "",
     var gold: Long = 0L,
     var knb: Long = 0L,
     var mapName: String = "",
