@@ -53,7 +53,8 @@ function statusBadge(st) {
 
 function renderAll() {
   const accounts = state.accounts || [];
-  const running = accounts.filter((a) => ['RUNNING', 'LOGGING_IN', 'STARTING', 'TRANSFERRING'].includes(a.runtime?.status));
+  const playing = accounts.filter((a) => ['RUNNING', 'TRANSFERRING'].includes(a.runtime?.status));
+  const loggingIn = accounts.filter((a) => ['STARTING', 'LOGGING_IN'].includes(a.runtime?.status));
   const totalHeap = accounts.reduce((s, a) => s + (Number(a.runtime?.heapMb) || 0), 0);
   const totalKnbSent = accounts.reduce((s, a) => s + (Number(a.stats?.totalKnbSent) || 0), 0);
   const totalItemsSent = accounts.reduce((s, a) => s + (Number(a.stats?.totalItemsSent) || 0), 0);
@@ -72,6 +73,11 @@ function renderAll() {
 
   const qSum = state.queueSummary || {};
   const bossInfo = qSum.bossHk || {};
+  const knbToday = Number(qSum.knbSentToday || 0);
+  const itemsToday = Number(qSum.itemsSentToday || 0);
+  const bossHourly = Number(bossInfo.totalKillsToday || 0);
+  const bossLbst = Number(bossInfo.lbstKillsToday || 0);
+  const bossTotalToday = Number(bossInfo.bossHkTotalKillsToday ?? (bossHourly + bossLbst));
   const towerEvalTxt = (qSum.towerTotalCount > 0)
     ? (qSum.towerEvalReady
       ? ` • 🏁 Đã xếp hạng tốc Tháp`
@@ -82,14 +88,16 @@ function renderAll() {
     : (qSum.phase === 'TOWER'
       ? `Pha 2 🗼 Tháp: <b>${qSum.towerDoneCount || 0}/${qSum.towerTotalCount || 0}</b>${qSum.topTowerFpm > 0 ? ` • Top ${qSum.topTowerFpm}t/p` : ''}${towerEvalTxt}`
       : `Xong ngày: <b>${qSum.farmDoneCount || 0}/${qSum.totalEnabled}</b>${towerEvalTxt}`);
+  const scaleTag = qSum.smartScaleActive ? ' • [8↔16]' : '';
   const queueSub = qSum.totalEnabled
-    ? `${phaseSub} (${qSum.schedulerMode === 'FIXED_SHIFT' ? 'Xoay ca' : 'Cuốn chiếu'})`
+    ? `${phaseSub} (${qSum.schedulerMode === 'FIXED_SHIFT' ? 'Xoay ca' : 'Cuốn chiếu'}${scaleTag})`
     : (state.schedulerRunning ? '🟢 Hệ thống đang chạy' : '⚪ Chế độ chờ');
   const avgSecText = bossInfo.avgKillSec > 0 ? ` • TB ${bossInfo.avgKillSec}s/acc` : '';
-  const todayKillText = bossInfo.totalKillsToday > 0 ? ` • Hạ hôm nay: <b>${bossInfo.totalKillsToday}</b> lượt${avgSecText}` : '';
+  const todayKillText = ` • Boss HK ngày: <b>${bossTotalToday}</b> (Giờ: ${bossHourly} + LBST: ${bossLbst})${avgSecText}`;
   const bossSub = (bossInfo.active && !bossInfo.completedEarly)
     ? `👹 Boss HK <b>${esc(bossInfo.label)}</b> (${bossInfo.doneCount || 0}/${bossInfo.totalEnabled || 0} xong • còn ${bossInfo.minutesRemaining ?? '?'}p${avgSecText} • Luyện công tổ đội)`
-    : (bossInfo.nextLabel ? `👹 Boss HK kế: ${esc(bossInfo.nextLabel)} (còn ${bossInfo.minutesUntilNext ?? '?'}p)${todayKillText}` : `Giới hạn: ${state.settings?.maxConcurrentTabs || 4} tab`);
+    : (bossInfo.nextLabel ? `👹 Boss HK kế: ${esc(bossInfo.nextLabel)} (còn ${bossInfo.minutesUntilNext ?? '?'}p)${todayKillText}` : `Boss HK ngày: <b>${bossTotalToday}</b> (Giờ: ${bossHourly} + LBST: ${bossLbst})`);
+  const loginNote = loggingIn.length > 0 ? ` <span style="font-size:11px;color:var(--muted)">(+${loggingIn.length} chờ login)</span>` : '';
 
   document.getElementById('statsGrid').innerHTML = `
     <div class="card">
@@ -98,8 +106,8 @@ function renderAll() {
       <div class="stat-sub">${state.schedulerRunning ? '🟢 Đang chạy' : '⚪ Chế độ chờ'} • ${queueSub}</div>
     </div>
     <div class="card">
-      <div class="stat-label">Đang Online &amp; Boss HK</div>
-      <div class="stat-val">${running.length} slot <span style="font-size:12px;color:var(--muted)">(Max ${state.settings?.maxConcurrentTabs || 4})</span></div>
+      <div class="stat-label">Đang cày (Online thật) &amp; Boss HK</div>
+      <div class="stat-val">${playing.length} tab${loginNote} <span style="font-size:12px;color:var(--muted)">(Max ${state.settings?.maxConcurrentTabs || 4})</span></div>
       <div class="stat-sub">${bossSub}</div>
     </div>
     <div class="card">
@@ -108,11 +116,28 @@ function renderAll() {
       <div class="stat-sub">${ramSubText}</div>
     </div>
     <div class="card">
-      <div class="stat-label">Tổng Đã Dồn Về Main</div>
-      <div class="stat-val">${fmtNum(totalKnbSent)} KNB</div>
-      <div class="stat-sub">+ ${totalItemsSent} đồ qua Thư <button class="sm" id="btnResetTransferStats" style="margin-left:4px;padding:1px 6px;">🗑 Reset</button></div>
+      <div class="stat-label">KNB Dồn 1 Ngày (${esc(qSum.vnDate || 'Hôm nay')})</div>
+      <div class="stat-val">${fmtNum(knbToday)} KNB <span style="font-size:12px;color:var(--muted)">(+${itemsToday} đồ)</span></div>
+      <div class="stat-sub">Tổng tích lũy: <b>${fmtNum(totalKnbSent)} KNB</b> (+${totalItemsSent} đồ) <button class="sm" id="btnResetTransferStats" style="margin-left:4px;padding:1px 6px;">🗑 Reset</button></div>
     </div>
   `;
+
+  const missEl = document.getElementById('bossMissBanner');
+  if (missEl) {
+    const misses = Array.isArray(bossInfo.missesToday) ? bossInfo.missesToday : [];
+    if (misses.length > 0) {
+      missEl.style.display = 'block';
+      missEl.innerHTML = `<div class="card" style="border-color:#991b1b;background:rgba(127,29,29,0.22);padding:8px 12px;">
+        <div style="font-weight:700;color:#fca5a5;font-size:12px;margin-bottom:4px;">⚠️ Cảnh báo tài khoản lỡ Boss HK hôm nay (${misses.length} lượt):</div>
+        <div style="max-height:95px;overflow-y:auto;font-size:11px;line-height:1.45;">
+          ${misses.map((m) => `<div>• <b>${esc(m.charName || m.username)}</b> [${esc(m.slotLabel)}]: <span style="color:#fecaca">${esc(m.reason)}</span></div>`).join('')}
+        </div>
+      </div>`;
+    } else {
+      missEl.style.display = 'none';
+      missEl.innerHTML = '';
+    }
+  }
 
   const shifts = state.shifts || [];
   document.getElementById('proxyStrip').innerHTML = shifts.map((sh) => {
@@ -275,6 +300,7 @@ function openAccountDialog({ kind, account = null }) {
     qua: true, khan: true, ttl: true, tt2: true, theGiaoDich: false, knbMua: 0,
     tbkTinVat: false, bangLbdt: false, bangPd: false,
     lienDau: false, lienDauMua: 0, uyThacWhenOut: false, treoMayToiManHinh: true,
+    autoApplyGamePrefs: true, autoSellJunk: true, preferredServer: '',
     doiNguyenLieu: [], dungDaiHongBao: true
   };
   const afterActionVal = !ac.afterDailyEnabled ? 'OFF' : ((ac.thap && !ac.afterDailyFarm) ? 'TOWER' : 'FARM');
@@ -315,6 +341,13 @@ function openAccountDialog({ kind, account = null }) {
       <div class="field"><label>Nhóm IP / Proxy</label><select id="fProxy">${proxyOpts}</select></div>
       <div class="field"><label>Số Ca cố định (0 = tự xếp)</label><input type="number" id="fShift" min="0" value="${account?.shiftGroup || 0}" /></div>
       <div class="field"><label>Gửi về Nick Chính</label><select id="fMainId">${mainOpts}</select></div>
+      <div class="field"><label>Máy chủ (Server)</label>
+        <select id="fServer">
+          <option value="" ${!ac.preferredServer ? 'selected' : ''}>Tự động (theo game)</option>
+          <option value="Bạch Kim" ${ac.preferredServer === 'Bạch Kim' ? 'selected' : ''}>Bạch Kim</option>
+          <option value="Đồ Xanh" ${ac.preferredServer === 'Đồ Xanh' ? 'selected' : ''}>Đồ Xanh</option>
+        </select>
+      </div>
       <div class="field" style="grid-column:1 / -1"><label class="chk"><input type="checkbox" id="fKeepRunning" ${account?.keepRunningAfterDaily ? 'checked' : ''} /> 📌 Giữ chạy sau khi hết tất cả hoạt động (không tự out nhường slot)</label></div>
     </div>
     <hr class="sep" />`}
@@ -336,6 +369,8 @@ function openAccountDialog({ kind, account = null }) {
       <label class="chk"><input type="checkbox" id="aTt2" ${ac.tt2 ? 'checked' : ''} /> Tiên Thảo Lộ ĐB</label>
       <label class="chk"><input type="checkbox" id="aGd" ${ac.theGiaoDich ? 'checked' : ''} /> Mua Thẻ Giao Dịch</label>
       <label class="chk"><input type="checkbox" id="aTreoMayBlack" ${ac.treoMayToiManHinh !== false ? 'checked' : ''} /> 🌑 Treo máy (Tối màn hình trong game)</label>
+      <label class="chk"><input type="checkbox" id="aAutoGamePrefs" ${ac.autoApplyGamePrefs !== false ? 'checked' : ''} /> ⚙️ Áp dụng thiết lập nhẹ chuẩn</label>
+      <label class="chk"><input type="checkbox" id="aSellJunk" ${ac.autoSellJunk !== false ? 'checked' : ''} /> 🗑️ Tự bán rác trắng (#tSellNo 10p)</label>
     </div>
     <div class="grid-2">
       <div class="field"><label>Sau khi xong hết hoạt động ngày</label>
@@ -541,6 +576,9 @@ function collectAutoAndTransferForm() {
     lienDau: Boolean(document.getElementById('aLienDau')?.checked),
     lienDauMua: Math.max(0, Math.min(20, Math.floor(Number(document.getElementById('aLienDauMua')?.value || 0)))),
     treoMayToiManHinh: document.getElementById('aTreoMayBlack') ? document.getElementById('aTreoMayBlack').checked : true,
+    autoApplyGamePrefs: document.getElementById('aAutoGamePrefs') ? document.getElementById('aAutoGamePrefs').checked : true,
+    autoSellJunk: document.getElementById('aSellJunk') ? document.getElementById('aSellJunk').checked : true,
+    ...(document.getElementById('fServer') ? { preferredServer: String(document.getElementById('fServer').value || '').trim() } : {}),
     tbkTinVat: Boolean(document.getElementById('aTbkTinVat')?.checked),
     bangLbdt: Boolean(document.getElementById('aBangLbdt')?.checked),
     bangPd: Boolean(document.getElementById('aBangPd')?.checked),
@@ -867,6 +905,7 @@ document.getElementById('btnSettings').onclick = () => {
   document.getElementById('setShiftOn').checked = s.shiftRotationEnabled !== false;
   document.getElementById('setShiftEarly').checked = s.autoSwitchWhenDailyDone !== false;
   document.getElementById('setMainYield').checked = s.mainYieldSlotWhenDone !== false;
+  if (document.getElementById('setSmartScale8to16')) document.getElementById('setSmartScale8to16').checked = Boolean(s.smartScale8to16);
   document.getElementById('setBossHkOn').checked = s.bossHkSchedulerEnabled !== false;
   const batOk = window.__androidNativeUi?.isIgnoringBatteryOpt ? window.__androidNativeUi.isIgnoringBatteryOpt() : false;
   document.getElementById('batteryStatusText').textContent = batOk
@@ -896,6 +935,7 @@ document.getElementById('btnSaveSettings').onclick = async () => {
       shiftRotationEnabled: document.getElementById('setShiftOn').checked,
       autoSwitchWhenDailyDone: document.getElementById('setShiftEarly').checked,
       mainYieldSlotWhenDone: document.getElementById('setMainYield').checked,
+      smartScale8to16: Boolean(document.getElementById('setSmartScale8to16')?.checked),
       bossHkSchedulerEnabled: document.getElementById('setBossHkOn').checked
     });
     document.getElementById('dlgSettings').close();

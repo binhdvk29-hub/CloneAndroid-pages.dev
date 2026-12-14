@@ -66,6 +66,7 @@ open class BaseSlotWorkerService : Service() {
         var blockAssets: Boolean = true
         var lightCanvas: Boolean = true
         var softReloadMin: Int = 60
+        var deviceSeed: String = ""
 
         var webView: WebView? = null
         var profile: Profile? = null
@@ -206,6 +207,7 @@ open class BaseSlotWorkerService : Service() {
         sess.blockAssets = b.getBoolean(SlotProtocol.KEY_BLOCK_ASSETS, true)
         sess.lightCanvas = b.getBoolean(SlotProtocol.KEY_LIGHT_CANVAS, true)
         sess.softReloadMin = b.getInt(SlotProtocol.KEY_SOFT_RELOAD_MIN, 60).coerceIn(30, 1440)
+        sess.deviceSeed = b.getString(SlotProtocol.KEY_DEVICE_SEED, "") ?: ""
 
         val targetProxyUrl = b.getString(SlotProtocol.KEY_PROXY_URL, "")
         proxyUser = b.getString(SlotProtocol.KEY_PROXY_USER, "")
@@ -349,7 +351,8 @@ open class BaseSlotWorkerService : Service() {
                     accountId = sess.accountId,
                     fpsHeadlessMs = sess.fpsMs,
                     disableCanvasRender = sess.lightCanvas,
-                    sessionSnapshot = sess.sessionSnapshot
+                    sessionSnapshot = sess.sessionSnapshot,
+                    deviceIdSeed = sess.deviceSeed
                 )
                 view?.evaluateJavascript(preload, null)
             }
@@ -361,7 +364,8 @@ open class BaseSlotWorkerService : Service() {
                     accountId = sess.accountId,
                     fpsHeadlessMs = sess.fpsMs,
                     disableCanvasRender = sess.lightCanvas,
-                    sessionSnapshot = sess.sessionSnapshot
+                    sessionSnapshot = sess.sessionSnapshot,
+                    deviceIdSeed = sess.deviceSeed
                 )
                 view?.evaluateJavascript(preload, null)
             }
@@ -429,7 +433,7 @@ open class BaseSlotWorkerService : Service() {
         if (!sess.isActive || sess.pollBusy) return
         sess.pollBusy = true
 
-        val probeScript = JsScripts.buildLoginAndProbeScript(sess.username, sess.password, sess.charName)
+        val probeScript = JsScripts.buildLoginAndProbeScript(sess.username, sess.password, sess.charName, sess.autoConfig.preferredServer)
         evalAsyncJs(sess, probeScript, 8000L) { wrap ->
             try {
                 if (!sess.isActive) return@evalAsyncJs

@@ -849,7 +849,7 @@ fun selectBossHkWavePlan(
 
     val baseMaxTabs = settings.maxConcurrentTabs
     val burstMax = settings.bossHkBurstMaxTabs.coerceAtLeast(4)
-    val globalBossCap = if (effectiveMode == "ALL_GROUPS_BURST") {
+    val globalBossCap = if (effectiveMode == "ALL_GROUPS_BURST" || settings.smartScale8to16) {
         maxOf(if (baseMaxTabs > 0) baseMaxTabs else MAX_ACCOUNTS_PER_IP, burstMax)
     } else {
         if (baseMaxTabs > 0) baseMaxTabs else MAX_ACCOUNTS_PER_IP

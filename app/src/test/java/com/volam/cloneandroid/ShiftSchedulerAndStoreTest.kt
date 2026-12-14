@@ -934,4 +934,69 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(GitHubUpdater.evaluateReleaseUpdate("v1.2.3", "1.2.2", "v1.2.2"))
         assertTrue(GitHubUpdater.evaluateReleaseUpdate("v1.10.0", "1.2.2", "v1.2.2"))
     }
+
+    @Test
+    fun androidOptimizations_smartScaleDailyStatsLbstMissesAndScripts() {
+        val dir = tempFolder.newFolder("android_opt")
+        val store = ConfigStore(dir)
+        store.load()
+        assertFalse(store.getSettings().smartScale8to16)
+        assertTrue(store.getSettings().deviceIdSeed.isNotBlank())
+
+        val sUpd = store.updateSettings(JSONObject().put("smartScale8to16", true).put("bossHkBurstMaxTabs", 16))
+        assertTrue(sUpd.smartScale8to16)
+
+        val acc = store.upsertAccount(
+            JSONObject()
+                .put("username", "and1")
+                .put("password", "p1")
+                .put("role", "CLONE")
+                .put("autoConfig", JSONObject().put("preferredServer", "Bạch Kim"))
+        )
+        assertTrue(acc.autoConfig.autoApplyGamePrefs)
+        assertTrue(acc.autoConfig.autoSellJunk)
+        assertEquals("Bạch Kim", acc.autoConfig.preferredServer)
+
+        store.recordTransferStats(acc.id, gold = 0L, knb = 420L, items = 2, vnDate = "2026-12-14")
+        store.recordAccountLbstBossKill(acc.id, "2026-12-14", 3)
+        store.markAccountBossSlotMissed(acc.id, "2026-12-14_720", "2026-12-14", "Kẹt đăng nhập")
+
+        val reloaded = ConfigStore(dir).apply { load() }
+        val rAcc = reloaded.getAccount(acc.id)!!
+        assertEquals("2026-12-14", rAcc.stats.dailyDate)
+        assertEquals(420L, rAcc.stats.knbSentToday)
+        assertEquals(2, rAcc.stats.itemsSentToday)
+        assertEquals(3, rAcc.dailyProgress.lbstBossHkKillsToday)
+        assertEquals("Kẹt đăng nhập", rAcc.dailyProgress.bossHkMissReasons["2026-12-14_720"])
+
+        val waveSmart = selectBossHkWavePlan(
+            accounts = listOf(rAcc),
+            runningAccounts = emptyList(),
+            proxyGroups = reloaded.listProxyGroups(),
+            settings = sUpd.copy(bossHkMode = "RELAY_WAVE", maxConcurrentTabs = 4),
+            bossWindow = com.volam.cloneandroid.core.BossHkWindow(active = true, phase = "FIGHT", slotId = "2026-12-14_720"),
+            vnDate = "2026-12-14"
+        )
+        assertEquals(16, waveSmart.globalBossCap)
+
+        val preload = JsScripts.buildPreloadScript(0, acc.id, 130, true, null, "seed-xyz")
+        assertTrue(preload.contains("seed-xyz"))
+        assertTrue(preload.contains("__vlmOrbitSpyActive"))
+        assertTrue(preload.contains("strokeRect"))
+
+        val login = JsScripts.buildLoginAndProbeScript("u", "p", "", "Bạch Kim")
+        assertTrue(login.contains("Bạch Kim"))
+        assertTrue(login.contains("SERVER_LOCKED"))
+
+        val assetFile = listOf(
+            File("app/src/main/assets/js/autopilot-template.js"),
+            File("src/main/assets/js/autopilot-template.js")
+        ).firstOrNull { it.exists() }
+        assertNotNull(assetFile)
+        val tpl = assetFile!!.readText(Charsets.UTF_8)
+        assertTrue(tpl.contains("h5g_direct"))
+        assertTrue(tpl.contains("applyStandardGamePrefsOnce"))
+        assertTrue(tpl.contains("runAutoSellJunkIfDue"))
+        assertTrue(tpl.contains("checkLbstRandomBossKill"))
+    }
 }

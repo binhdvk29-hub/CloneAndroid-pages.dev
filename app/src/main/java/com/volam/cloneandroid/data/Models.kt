@@ -53,7 +53,10 @@ data class AutoConfig(
     val lienDau: Boolean = false,
     val lienDauMua: Int = 0,
     val uyThacWhenOut: Boolean = false,
-    val treoMayToiManHinh: Boolean = true
+    val treoMayToiManHinh: Boolean = true,
+    val autoApplyGamePrefs: Boolean = true,
+    val autoSellJunk: Boolean = true,
+    val preferredServer: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("on", on)
@@ -99,6 +102,9 @@ data class AutoConfig(
         put("lienDauMua", lienDauMua)
         put("uyThacWhenOut", uyThacWhenOut)
         put("treoMayToiManHinh", treoMayToiManHinh)
+        put("autoApplyGamePrefs", autoApplyGamePrefs)
+        put("autoSellJunk", autoSellJunk)
+        put("preferredServer", preferredServer)
     }
 
     fun mergePatch(patch: JSONObject): AutoConfig {
@@ -154,7 +160,10 @@ data class AutoConfig(
             lienDau = if (patch.has("lienDau")) patch.optBoolean("lienDau", lienDau) else lienDau,
             lienDauMua = if (patch.has("lienDauMua")) patch.optInt("lienDauMua", lienDauMua).coerceIn(0, 20) else lienDauMua,
             uyThacWhenOut = if (patch.has("uyThacWhenOut")) patch.optBoolean("uyThacWhenOut", uyThacWhenOut) else uyThacWhenOut,
-            treoMayToiManHinh = if (patch.has("treoMayToiManHinh")) patch.optBoolean("treoMayToiManHinh", treoMayToiManHinh) else treoMayToiManHinh
+            treoMayToiManHinh = if (patch.has("treoMayToiManHinh")) patch.optBoolean("treoMayToiManHinh", treoMayToiManHinh) else treoMayToiManHinh,
+            autoApplyGamePrefs = if (patch.has("autoApplyGamePrefs")) patch.optBoolean("autoApplyGamePrefs", autoApplyGamePrefs) else autoApplyGamePrefs,
+            autoSellJunk = if (patch.has("autoSellJunk")) patch.optBoolean("autoSellJunk", autoSellJunk) else autoSellJunk,
+            preferredServer = if (patch.has("preferredServer")) patch.optString("preferredServer", preferredServer).trim() else preferredServer
         )
     }
 
@@ -270,7 +279,11 @@ data class AccountStats(
     val totalKnbSent: Long = 0L,
     val totalItemsSent: Int = 0,
     val totalTransfers: Int = 0,
-    val lastTransferAt: String? = null
+    val lastTransferAt: String? = null,
+    val dailyDate: String = "",
+    val knbSentToday: Long = 0L,
+    val itemsSentToday: Int = 0,
+    val transfersToday: Int = 0
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("totalGoldSent", totalGoldSent)
@@ -278,6 +291,10 @@ data class AccountStats(
         put("totalItemsSent", totalItemsSent)
         put("totalTransfers", totalTransfers)
         put("lastTransferAt", lastTransferAt ?: JSONObject.NULL)
+        put("dailyDate", dailyDate)
+        put("knbSentToday", knbSentToday)
+        put("itemsSentToday", itemsSentToday)
+        put("transfersToday", transfersToday)
     }
 
     companion object {
@@ -288,7 +305,11 @@ data class AccountStats(
                 totalKnbSent = obj.optLong("totalKnbSent", 0L),
                 totalItemsSent = obj.optInt("totalItemsSent", 0),
                 totalTransfers = obj.optInt("totalTransfers", 0),
-                lastTransferAt = obj.optString("lastTransferAt", "").takeIf { it.isNotEmpty() && it != "null" }
+                lastTransferAt = obj.optString("lastTransferAt", "").takeIf { it.isNotEmpty() && it != "null" },
+                dailyDate = obj.optString("dailyDate", ""),
+                knbSentToday = obj.optLong("knbSentToday", 0L).coerceAtLeast(0L),
+                itemsSentToday = obj.optInt("itemsSentToday", 0).coerceAtLeast(0),
+                transfersToday = obj.optInt("transfersToday", 0).coerceAtLeast(0)
             )
         }
     }
@@ -306,7 +327,10 @@ data class DailyProgress(
     val lastUyThacAt: Long = 0L,
     val bossHkSlotsDone: List<String> = emptyList(),
     val bossHkKillsDate: String = "",
-    val bossHkKillsToday: Int = 0
+    val bossHkKillsToday: Int = 0,
+    val lbstBossHkDate: String = "",
+    val lbstBossHkKillsToday: Int = 0,
+    val bossHkMissReasons: Map<String, String> = emptyMap()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("farmDoneDate", farmDoneDate)
@@ -321,6 +345,9 @@ data class DailyProgress(
         put("bossHkSlotsDone", JSONArray(bossHkSlotsDone))
         put("bossHkKillsDate", bossHkKillsDate)
         put("bossHkKillsToday", bossHkKillsToday)
+        put("lbstBossHkDate", lbstBossHkDate)
+        put("lbstBossHkKillsToday", lbstBossHkKillsToday)
+        put("bossHkMissReasons", JSONObject(bossHkMissReasons))
     }
 
     companion object {
@@ -330,6 +357,16 @@ data class DailyProgress(
             val slots = if (arr != null) {
                 (0 until arr.length()).mapNotNull { i -> arr.optString(i).trim().takeIf { it.isNotEmpty() } }
             } else emptyList()
+            val missObj = obj.optJSONObject("bossHkMissReasons")
+            val missMap = LinkedHashMap<String, String>()
+            if (missObj != null) {
+                val keys = missObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = missObj.optString(k, "").trim()
+                    if (k.isNotBlank() && v.isNotEmpty()) missMap[k] = v
+                }
+            }
             val rawFpm = obj.optDouble("towerSpeedFpm", 0.0)
             return DailyProgress(
                 farmDoneDate = obj.optString("farmDoneDate", ""),
@@ -343,7 +380,10 @@ data class DailyProgress(
                 lastUyThacAt = obj.optLong("lastUyThacAt", 0L).coerceAtLeast(0L),
                 bossHkSlotsDone = slots,
                 bossHkKillsDate = obj.optString("bossHkKillsDate", ""),
-                bossHkKillsToday = obj.optInt("bossHkKillsToday", 0).coerceAtLeast(0)
+                bossHkKillsToday = obj.optInt("bossHkKillsToday", 0).coerceAtLeast(0),
+                lbstBossHkDate = obj.optString("lbstBossHkDate", ""),
+                lbstBossHkKillsToday = obj.optInt("lbstBossHkKillsToday", 0).coerceAtLeast(0),
+                bossHkMissReasons = missMap
             )
         }
     }
@@ -485,6 +525,8 @@ data class AppSettings(
     val bossHkPrepMinutes: Int = 3,
     val bossHkMaxFightMinutes: Int = 0,
     val bossHkBurstMaxTabs: Int = 8,
+    val smartScale8to16: Boolean = false,
+    val deviceIdSeed: String = "",
     val githubRepo: String = DEFAULT_GITHUB_REPO,
     val githubBranch: String = "main"
 ) {
@@ -511,6 +553,8 @@ data class AppSettings(
         put("bossHkPrepMinutes", bossHkPrepMinutes)
         put("bossHkMaxFightMinutes", bossHkMaxFightMinutes)
         put("bossHkBurstMaxTabs", bossHkBurstMaxTabs)
+        put("smartScale8to16", smartScale8to16)
+        put("deviceIdSeed", deviceIdSeed)
         put("githubRepo", githubRepo)
         put("githubBranch", githubBranch)
     }
@@ -541,6 +585,8 @@ data class AppSettings(
             bossHkPrepMinutes = (if (patch.has("bossHkPrepMinutes")) patch.optInt("bossHkPrepMinutes", bossHkPrepMinutes) else bossHkPrepMinutes).coerceIn(1, 10),
             bossHkMaxFightMinutes = (if (patch.has("bossHkMaxFightMinutes")) patch.optInt("bossHkMaxFightMinutes", bossHkMaxFightMinutes) else bossHkMaxFightMinutes).coerceIn(0, 30),
             bossHkBurstMaxTabs = (if (patch.has("bossHkBurstMaxTabs")) patch.optInt("bossHkBurstMaxTabs", bossHkBurstMaxTabs) else bossHkBurstMaxTabs).coerceIn(2, 16),
+            smartScale8to16 = if (patch.has("smartScale8to16")) patch.optBoolean("smartScale8to16", smartScale8to16) else smartScale8to16,
+            deviceIdSeed = (if (patch.has("deviceIdSeed")) patch.optString("deviceIdSeed", deviceIdSeed) else deviceIdSeed).trim(),
             githubRepo = (if (patch.has("githubRepo")) patch.optString("githubRepo", githubRepo) else githubRepo).trim().ifBlank { DEFAULT_GITHUB_REPO },
             githubBranch = (if (patch.has("githubBranch")) patch.optString("githubBranch", githubBranch) else githubBranch).trim().ifBlank { "main" }
         )

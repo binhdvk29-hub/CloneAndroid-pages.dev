@@ -33,6 +33,7 @@ import com.volam.cloneandroid.data.AutoConfig
 import com.volam.cloneandroid.data.ConfigStore
 import com.volam.cloneandroid.data.LogEntry
 import com.volam.cloneandroid.data.MAX_ACCOUNTS_PER_IP
+import com.volam.cloneandroid.data.ProxyGroup
 import com.volam.cloneandroid.data.TransferConfig
 import com.volam.cloneandroid.data.WorkerRuntimeState
 import com.volam.cloneandroid.data.normNoAccent
@@ -119,6 +120,7 @@ class CoordinatorService : Service() {
     private var bossTimedOutSlotId: String = ""
 
     private val bossTimedOutIds = Collections.synchronizedSet(HashSet<String>())
+    private val recordedMissSlotIds = Collections.synchronizedSet(HashSet<String>())
     private var bossStatsDate: String = ""
     private var bossStatsSlotId: String = ""
     private val bossSlotDurationsSec = ArrayList<Int>()
@@ -552,6 +554,11 @@ class CoordinatorService : Service() {
                     recordBossKillDuration(cleared, rt, vnDate)
                     triggerImmediateSchedulerStep()
                 }
+                val lbstKills = d.optInt("lbstBossHkKills", 0)
+                if (lbstKills > 0) {
+                    val vnDate = getVnClock().vnDate
+                    store.recordAccountLbstBossKill(accountId, vnDate, lbstKills)
+                }
                 val accTel = store.getAccount(accountId)
                 val vnDateTel = getVnClock().vnDate
                 if (accTel != null && accTel.dailyProgress.farmDoneDate == vnDateTel && !accTel.autoConfig.thapNeDon) {
@@ -951,6 +958,7 @@ class CoordinatorService : Service() {
                     putBoolean(SlotProtocol.KEY_LIGHT_CANVAS, freshSettings.disableCanvasRender)
                     putInt(SlotProtocol.KEY_SOFT_RELOAD_MIN, freshSettings.softReloadMinutes)
                     putBoolean(SlotProtocol.KEY_USE_MULTI_PROFILE, useMultiProfile)
+                    putString(SlotProtocol.KEY_DEVICE_SEED, freshSettings.deviceIdSeed)
                 }
                 val m = Message.obtain(null, SlotProtocol.CMD_START).apply {
                     replyTo = serviceMessenger
@@ -1221,7 +1229,7 @@ class CoordinatorService : Service() {
             } else {
                 rt.lastTransferAt = System.currentTimeMillis()
                 if (sentKnb > 0L || sentItems > 0) {
-                    store.recordTransferStats(accountId, knb = sentKnb, items = sentItems)
+                    store.recordTransferStats(accountId, knb = sentKnb, items = sentItems, vnDate = getVnClock().vnDate)
                     if (isMain) {
                         logMsg(accountId, "📦 Nick Chính đã dồn Thư đi [$targetChar]: $sentKnb KNB + $sentItems vật phẩm", "success")
                     } else {
@@ -1519,6 +1527,15 @@ class CoordinatorService : Service() {
         }
 
         // Branch 2: Normal Hours (outside Boss HK window or 100% completed early)
+        for (slotMin in BOSS_HK_SLOTS_MIN) {
+            if (vnClock.curMin >= slotMin + BOSS_HK_DURATION_MIN) {
+                val pastSlotId = "${vnClock.vnDate}_$slotMin"
+                if (recordedMissSlotIds.add(pastSlotId)) {
+                    recordMissedBossSlots(pastSlotId, vnClock, accounts, proxyGroups)
+                }
+            }
+        }
+
         val justExitedBoss = lastBossSlotId.isNotEmpty()
         if (justExitedBoss) {
             lastBossSlotId = ""
@@ -1526,13 +1543,13 @@ class CoordinatorService : Service() {
             bossTimedOutIds.clear()
             bossTimedOutSlotId = ""
             logMsg(null, "✅ Kết thúc khung giờ Boss HK → quét lại nhật ký ngày, mở lại acc Giữ chạy & các acc chưa xong việc ngày")
-            if (settings.schedulerMode != "FIXED_SHIFT") {
+            if (settings.schedulerMode != "FIXED_SHIFT" || settings.smartScale8to16) {
                 val pausedNow = getPausedIdsSet()
                 for (acc in store.listAccounts()) {
                     if (pausedNow.contains(acc.id)) continue
                     val rt = workers[acc.id] ?: continue
                     if (rt.status !in listOf("STARTING", "LOGGING_IN", "RUNNING") || rt.finishingOut) continue
-                    val isDoneToday = acc.dailyProgress.farmDoneDate == vnClock.vnDate
+                    val isDoneToday = acc.dailyProgress.farmDoneDate == vnClock.vnDate && (!accountWantsTower(acc) || acc.dailyProgress.towerDoneDate == vnClock.vnDate)
                     val keepPinned = acc.keepRunningAfterDaily || (acc.role == "MAIN" && !settings.mainYieldSlotWhenDone)
                     if (isDoneToday && !keepPinned) {
                         rt.finishingOut = true
@@ -1540,13 +1557,31 @@ class CoordinatorService : Service() {
                             runTransferForAccount(acc.id)
                         }
                         stopAccount(acc.id, gracefulLogout = true)
-                        logMsg(acc.id, "🔄 [Hậu Boss] [${acc.username}] Đã xong HĐ ngày (không Giữ chạy) → nhường slot cho Giữ chạy & acc còn việc ngày")
+                        logMsg(acc.id, "🔄 [Hậu Boss] [${acc.username}] Đã xong HĐ ngày (không Giữ chạy) → nhường slot / co tab tiết kiệm RAM")
                     }
                 }
             }
         }
 
         if (settings.schedulerMode == "FIXED_SHIFT") {
+            if (settings.smartScale8to16) {
+                val pausedScale = getPausedIdsSet()
+                for (acc in accounts) {
+                    if (pausedScale.contains(acc.id)) continue
+                    val rt = workers[acc.id] ?: continue
+                    if (rt.status != "RUNNING" || rt.finishingOut) continue
+                    if (acc.keepRunningAfterDaily || (acc.role == "MAIN" && !settings.mainYieldSlotWhenDone)) continue
+                    val fullDoneToday = acc.dailyProgress.farmDoneDate == vnClock.vnDate && (!accountWantsTower(acc) || acc.dailyProgress.towerDoneDate == vnClock.vnDate)
+                    if (fullDoneToday) {
+                        rt.finishingOut = true
+                        if (acc.transferConfig.enabled && rt.startedAt != null && (System.currentTimeMillis() - rt.startedAt!!) >= 30_000L) {
+                            runTransferForAccount(acc.id)
+                        }
+                        stopAccount(acc.id, gracefulLogout = true)
+                        logMsg(acc.id, "📉 [8 <-> 16] [${acc.username}] Đã xong việc ngày → tự thoát giảm RAM/CPU")
+                    }
+                }
+            }
             if (settings.shiftRotationEnabled) {
                 val shiftMs = settings.shiftDurationMinutes * 60_000L
                 val plan = buildShiftPlan(accounts, proxyGroups, settings)
@@ -1955,6 +1990,32 @@ class CoordinatorService : Service() {
         val totalKillsToday = enabledAccounts.sumOf {
             if (it.dailyProgress.bossHkKillsDate == vnClock.vnDate) it.dailyProgress.bossHkKillsToday else 0
         }
+        val lbstKillsToday = enabledAccounts.sumOf {
+            if (it.dailyProgress.lbstBossHkDate == vnClock.vnDate) it.dailyProgress.lbstBossHkKillsToday else 0
+        }
+        val bossHkTotalKillsToday = totalKillsToday + lbstKillsToday
+        val onlinePlayingCount = accounts.count { (workers[it.id]?.status) in listOf("RUNNING", "TRANSFERRING") }
+        val loggingInCount = accounts.count { (workers[it.id]?.status) in listOf("STARTING", "LOGGING_IN") }
+        val pausedVisibleCount = accounts.count { workers[it.id]?.status == "PAUSED_VISIBLE" }
+        val knbSentToday = accounts.sumOf { if (it.stats.dailyDate == vnClock.vnDate) it.stats.knbSentToday else 0L }
+        val itemsSentToday = accounts.sumOf { if (it.stats.dailyDate == vnClock.vnDate) it.stats.itemsSentToday else 0 }
+        val missesArr = JSONArray()
+        for (a in enabledAccounts) {
+            for ((slotKey, reason) in a.dailyProgress.bossHkMissReasons) {
+                if (!slotKey.startsWith("${vnClock.vnDate}_")) continue
+                val mMin = slotKey.substringAfter("_", "0").toIntOrNull() ?: 0
+                val hh = (mMin / 60).toString().padStart(2, '0')
+                val mm = (mMin % 60).toString().padStart(2, '0')
+                missesArr.put(JSONObject().apply {
+                    put("accountId", a.id)
+                    put("username", a.username)
+                    put("charName", a.charName)
+                    put("slotId", slotKey)
+                    put("slotLabel", "$hh:$mm")
+                    put("reason", reason)
+                })
+            }
+        }
         val avgKillSec = synchronized(bossSlotDurationsSec) {
             val samples = when {
                 bossWin.active && bossStatsSlotId == bossWin.slotId && bossSlotDurationsSec.isNotEmpty() -> bossSlotDurationsSec
@@ -1981,6 +2042,12 @@ class CoordinatorService : Service() {
                 put("vnDate", vnClock.vnDate)
                 put("schedulerMode", settings.schedulerMode)
                 put("phase", queuePhase)
+                put("smartScaleActive", settings.smartScale8to16)
+                put("onlinePlayingCount", onlinePlayingCount)
+                put("loggingInCount", loggingInCount)
+                put("pausedVisibleCount", pausedVisibleCount)
+                put("knbSentToday", knbSentToday)
+                put("itemsSentToday", itemsSentToday)
                 put("farmDoneCount", farmDoneCount)
                 put("totalEnabled", enabledAccounts.size)
                 put("dailyDoneCount", dailyDoneCount)
@@ -1999,12 +2066,47 @@ class CoordinatorService : Service() {
                     put("pendingCount", bossPlan.pendingCount)
                     put("totalEnabled", bossPlan.totalEnabled)
                     put("totalKillsToday", totalKillsToday)
+                    put("lbstKillsToday", lbstKillsToday)
+                    put("bossHkTotalKillsToday", bossHkTotalKillsToday)
+                    put("missesToday", missesArr)
                     put("avgKillSec", avgKillSec)
                     put("completedEarly", bossWin.active && completedBossSlotId == bossWin.slotId)
                     put("maxFightMinutes", settings.bossHkMaxFightMinutes)
                 })
             })
             put("logs", logsArr)
+        }
+    }
+
+    private fun recordMissedBossSlots(
+        slotId: String,
+        vnClock: VnClock,
+        accounts: List<AccountRecord>,
+        proxyGroups: List<ProxyGroup>
+    ) {
+        val targetNorm = normalizeSlotId(slotId)
+        if (targetNorm.isEmpty()) return
+        val groupsMap = proxyGroups.associateBy { it.id }
+        val timedCopy = synchronized(bossTimedOutIds) { bossTimedOutIds.toSet() }
+        for (acc in accounts) {
+            if (!acc.enabled) continue
+            val doneAlready = acc.dailyProgress.bossHkKillsDate == vnClock.vnDate &&
+                acc.dailyProgress.bossHkSlotsDone.any { normalizeSlotId(it) == targetNorm }
+            if (doneAlready) continue
+            if (acc.dailyProgress.bossHkMissReasons.containsKey(targetNorm)) continue
+
+            val rt = workers[acc.id]
+            val reason = when {
+                !schedulerRunning -> "Chưa bật chạy hệ thống (Scheduler dừng)"
+                rt != null && rt.status == "ERROR" -> "Lỗi tab/mạng (${rt.error.ifBlank { "mất kết nối" }})"
+                rt != null && rt.status in listOf("STARTING", "LOGGING_IN") -> "Kẹt ở bước đăng nhập (${rt.phase.ifBlank { rt.status }})"
+                (rt != null && rt.bossSlotTrackedId == targetNorm && rt.bossSlotStartedAt > 0L) || timedCopy.contains(acc.id) ->
+                    "Vào đánh nhưng chưa hạ kịp trong 30p (hết giờ Boss)"
+                (groupsMap[acc.proxyGroupId.ifBlank { "direct" }]?.maxOnline ?: 8) <= 0 ->
+                    "Nhóm Proxy đang ngoại tuyến"
+                else -> "Chưa kịp đến lượt xoay ca 30p Boss HK (giới hạn 8 acc/IP)"
+            }
+            store.markAccountBossSlotMissed(acc.id, targetNorm, vnClock.vnDate, reason)
         }
     }
 

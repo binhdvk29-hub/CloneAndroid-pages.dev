@@ -100,11 +100,13 @@ object JsScripts {
         accountId: String = "",
         fpsHeadlessMs: Int = 130,
         disableCanvasRender: Boolean = true,
-        sessionSnapshot: JSONObject? = null
+        sessionSnapshot: JSONObject? = null,
+        deviceIdSeed: String = ""
     ): String {
         val snapJson = sessionSnapshot?.toString() ?: "null"
         val clampedMs = fpsHeadlessMs.coerceIn(50, 500)
         val accJson = JSONObject.quote(accountId)
+        val seedJson = JSONObject.quote(deviceIdSeed)
 
         return """
 (function () {
@@ -125,6 +127,10 @@ object JsScripts {
           localStorage.setItem(k, initSnap[k]);
         }
       }
+    }
+    var seed = $seedJson;
+    if (seed && !localStorage.getItem('jxDev')) {
+      localStorage.setItem('jxDev', seed);
     }
   } catch (eSnap) {}
 
@@ -251,7 +257,9 @@ object JsScripts {
     function scheduleTick() {
       if (loopRunning) return;
       loopRunning = true;
-      var effectiveInterval = window.__vlmOrbitSpyActive ? Math.min(targetInterval, 40) : targetInterval;
+      var effectiveInterval = window.__vlmOrbitSpyActive
+        ? Math.min(targetInterval, 40)
+        : (window.__vlmOrbitTowerActive ? Math.min(targetInterval, 70) : targetInterval);
       setTimeout(flushRaf, effectiveInterval);
     }
 
@@ -279,6 +287,20 @@ object JsScripts {
 
     try {
       var origGetCtx = HTMLCanvasElement.prototype.getContext;
+      if (typeof CanvasRenderingContext2D !== 'undefined' && CanvasRenderingContext2D.prototype && !CanvasRenderingContext2D.prototype.__pcSkiaPatched) {
+        CanvasRenderingContext2D.prototype.__pcSkiaPatched = true;
+        var cp = CanvasRenderingContext2D.prototype;
+        var wrapSkiaSkip = function (origFn) {
+          if (typeof origFn !== 'function') return function () {};
+          return function () {
+            if (!window.__vlmOrbitSpyActive && this && this.canvas && (this.canvas.width > 240 || this.canvas.height > 240)) return;
+            return origFn.apply(this, arguments);
+          };
+        };
+        ['fill', 'stroke', 'fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'arc', 'ellipse', 'drawImage', 'putImageData'].forEach(function (fnName) {
+          if (typeof cp[fnName] === 'function') cp[fnName] = wrapSkiaSkip(cp[fnName]);
+        });
+      }
       HTMLCanvasElement.prototype.getContext = function (kind) {
         if (kind && String(kind).toLowerCase().indexOf('webgl') >= 0) {
           return null;
@@ -292,16 +314,6 @@ object JsScripts {
             var cv = ctx.canvas;
             if (cv && (cv.width > 240 || cv.height > 240)) {
               var noop = function () {};
-              ctx.drawImage = noop;
-              ctx.putImageData = noop;
-              ctx.fillRect = noop;
-              ctx.strokeRect = noop;
-              ctx.clearRect = noop;
-              ctx.fillText = function () { if (window.__vlmOrbitSpyActive) return CanvasRenderingContext2D.prototype.fillText.apply(this, arguments); };
-              ctx.strokeText = function () { if (window.__vlmOrbitSpyActive) return CanvasRenderingContext2D.prototype.strokeText.apply(this, arguments); };
-              ctx.fill = noop;
-              ctx.stroke = function () { if (window.__vlmOrbitSpyActive) return CanvasRenderingContext2D.prototype.stroke.apply(this, arguments); };
-              ctx.arc = function () { if (window.__vlmOrbitSpyActive) return CanvasRenderingContext2D.prototype.arc.apply(this, arguments); };
               ctx.createLinearGradient = function () { return { addColorStop: noop }; };
               ctx.createRadialGradient = function () { return { addColorStop: noop }; };
             }
@@ -347,10 +359,10 @@ object JsScripts {
 
   window.__pcTrimDom = function () {
     try {
-      var boxes = document.querySelectorAll('#log, .log, #chat, .chat, #logs');
+      var boxes = document.querySelectorAll('#log, .log, #chat, .chat, #logs, #u20lines, #chatLines, #logBox, #u20log');
       for (var b = 0; b < boxes.length; b++) {
         var box = boxes[b];
-        while (box.children && box.children.length > 80) {
+        while (box.children && box.children.length > 55) {
           box.removeChild(box.firstElementChild);
         }
       }
@@ -367,10 +379,16 @@ object JsScripts {
         """.trimIndent()
     }
 
-    fun buildLoginAndProbeScript(username: String, password: String, charName: String = ""): String {
+    fun buildLoginAndProbeScript(
+        username: String,
+        password: String,
+        charName: String = "",
+        preferredServer: String = ""
+    ): String {
         val uJson = JSONObject.quote(username)
         val pJson = JSONObject.quote(password)
         val cJson = JSONObject.quote(charName)
+        val svJson = JSONObject.quote(preferredServer)
         return """
 (async function () {
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -486,12 +504,33 @@ object JsScripts {
   var svOk = document.getElementById('svOk');
   if (isVis(svChon) || isVis(svOk)) {
     var svScope = svChon || document;
-    var activeSv = svScope.querySelector('[data-sv].on:not(.x)');
-    if (!activeSv) {
-      var firstSv = svScope.querySelector('[data-sv]:not(.x)');
-      if (firstSv && canClickCooled('svPick', 1200)) {
-        realClick(firstSv);
-        await sleep(120);
+    var prefSv = norm($svJson);
+    if (prefSv) {
+      var allSv = svScope.querySelectorAll('[data-sv]');
+      var matchedSv = null;
+      for (var si = 0; si < allSv.length; si++) {
+        if (norm(allSv[si].innerText || allSv[si].textContent || '').indexOf(prefSv) >= 0) {
+          matchedSv = allSv[si];
+          break;
+        }
+      }
+      if (matchedSv) {
+        if (matchedSv.classList && matchedSv.classList.contains('x')) {
+          return { phase: 'SERVER_LOCKED', loginError: 'Máy chủ ' + $svJson + ' đang khóa/đầy' };
+        }
+        if (!(matchedSv.classList && matchedSv.classList.contains('on')) && canClickCooled('svPick', 1200)) {
+          realClick(matchedSv);
+          await sleep(120);
+        }
+      }
+    } else {
+      var activeSv = svScope.querySelector('[data-sv].on:not(.x)');
+      if (!activeSv) {
+        var firstSv = svScope.querySelector('[data-sv]:not(.x)');
+        if (firstSv && canClickCooled('svPick', 1200)) {
+          realClick(firstSv);
+          await sleep(120);
+        }
       }
     }
     if (isVis(svOk) && !svOk.disabled && canClickCooled('svOk', 2500)) {

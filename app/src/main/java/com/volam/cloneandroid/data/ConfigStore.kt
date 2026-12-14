@@ -23,12 +23,19 @@ class ConfigStore(private val dataDir: File) {
     fun load() = synchronized(lock) {
         ensureDirs()
         if (!dbFile.exists()) {
+            settings = settings.copy(deviceIdSeed = settings.deviceIdSeed.ifBlank { java.util.UUID.randomUUID().toString().replace("-", "").take(16) })
             saveLocked()
             return@synchronized
         }
         try {
             val parsed = JSONObject(dbFile.readText(Charsets.UTF_8))
-            settings = AppSettings.fromJson(parsed.optJSONObject("settings"))
+            var loadedSettings = AppSettings.fromJson(parsed.optJSONObject("settings"))
+            var migrated = false
+            if (loadedSettings.deviceIdSeed.isBlank()) {
+                loadedSettings = loadedSettings.copy(deviceIdSeed = java.util.UUID.randomUUID().toString().replace("-", "").take(16))
+                migrated = true
+            }
+            settings = loadedSettings
 
             val pgArr = parsed.optJSONArray("proxyGroups")
             val loadedGroups = mutableListOf<ProxyGroup>()
@@ -45,7 +52,6 @@ class ConfigStore(private val dataDir: File) {
 
             val accArr = parsed.optJSONArray("accounts")
             accounts.clear()
-            var migrated = false
             if (accArr != null) {
                 for (i in 0 until accArr.length()) {
                     accArr.optJSONObject(i)?.let { rawObj ->
@@ -388,18 +394,34 @@ class ConfigStore(private val dataDir: File) {
         count
     }
 
-    fun recordTransferStats(accId: String, gold: Long = 0L, knb: Long = 0L, items: Int = 0) = synchronized(lock) {
+    private fun currentVnDate(): String {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("GMT+7"))
+        val y = cal.get(java.util.Calendar.YEAR)
+        val m = cal.get(java.util.Calendar.MONTH) + 1
+        val d = cal.get(java.util.Calendar.DAY_OF_MONTH)
+        return "$y-$m-$d"
+    }
+
+    fun recordTransferStats(accId: String, gold: Long = 0L, knb: Long = 0L, items: Int = 0, vnDate: String = "") = synchronized(lock) {
         val idx = accounts.indexOfFirst { it.id == accId }
         if (idx < 0) return@synchronized
         val acc = accounts[idx]
         val st = acc.stats
+        val d = vnDate.ifBlank { currentVnDate() }
+        val knbAdd = knb.coerceAtLeast(0L)
+        val itemsAdd = items.coerceAtLeast(0)
+        val sameDay = st.dailyDate == d
         accounts[idx] = acc.copy(
             stats = st.copy(
                 totalGoldSent = st.totalGoldSent + gold.coerceAtLeast(0L),
-                totalKnbSent = st.totalKnbSent + knb.coerceAtLeast(0L),
-                totalItemsSent = st.totalItemsSent + items.coerceAtLeast(0),
+                totalKnbSent = st.totalKnbSent + knbAdd,
+                totalItemsSent = st.totalItemsSent + itemsAdd,
                 totalTransfers = st.totalTransfers + 1,
-                lastTransferAt = Instant.now().toString()
+                lastTransferAt = Instant.now().toString(),
+                dailyDate = d,
+                knbSentToday = (if (sameDay) st.knbSentToday else 0L) + knbAdd,
+                itemsSentToday = (if (sameDay) st.itemsSentToday else 0) + itemsAdd,
+                transfersToday = (if (sameDay) st.transfersToday else 0) + 1
             )
         )
         saveLocked()
@@ -562,13 +584,53 @@ class ConfigStore(private val dataDir: File) {
         val baseSlots = if (cur.bossHkKillsDate == vnDate) cur.bossHkSlotsDone else emptyList()
         if (baseSlots.contains(normSlot)) return@synchronized true
         val updatedSlots = baseSlots + normSlot
+        val cleanedMisses = cur.bossHkMissReasons.toMutableMap().apply { remove(normSlot) }
         accounts[idx] = acc.copy(
             dailyProgress = cur.copy(
                 bossHkSlotsDone = updatedSlots,
                 bossHkKillsDate = vnDate,
-                bossHkKillsToday = updatedSlots.size
+                bossHkKillsToday = updatedSlots.size,
+                bossHkMissReasons = cleanedMisses
             )
         )
+        saveLocked()
+        true
+    }
+
+    fun recordAccountLbstBossKill(accId: String, vnDate: String, killsCount: Int): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0 || killsCount <= 0) return@synchronized false
+        val acc = accounts[idx]
+        val cur = acc.dailyProgress
+        val prevCount = if (cur.lbstBossHkDate == vnDate) cur.lbstBossHkKillsToday else 0
+        val nextCount = maxOf(prevCount, killsCount)
+        if (cur.lbstBossHkDate == vnDate && prevCount == nextCount) return@synchronized false
+        accounts[idx] = acc.copy(
+            dailyProgress = cur.copy(
+                lbstBossHkDate = vnDate,
+                lbstBossHkKillsToday = nextCount
+            )
+        )
+        saveLocked()
+        true
+    }
+
+    fun markAccountBossSlotMissed(accId: String, slotId: String, vnDate: String, reason: String): Boolean = synchronized(lock) {
+        val idx = accounts.indexOfFirst { it.id == accId }
+        if (idx < 0 || slotId.isBlank() || reason.isBlank()) return@synchronized false
+        val normSlot = normalizeSlotId(slotId)
+        val acc = accounts[idx]
+        val cur = acc.dailyProgress
+        if (cur.bossHkKillsDate == vnDate && cur.bossHkSlotsDone.any { normalizeSlotId(it) == normSlot }) {
+            return@synchronized false
+        }
+        val nextMisses = LinkedHashMap<String, String>()
+        for ((k, v) in cur.bossHkMissReasons) {
+            if (k.startsWith("${vnDate}_")) nextMisses[k] = v
+        }
+        if (nextMisses[normSlot] == reason) return@synchronized false
+        nextMisses[normSlot] = reason
+        accounts[idx] = acc.copy(dailyProgress = cur.copy(bossHkMissReasons = nextMisses))
         saveLocked()
         true
     }

@@ -399,7 +399,7 @@ class InspectActivity : Activity() {
         autoStepAttempt++
         mainHandler.postDelayed({
             if (isFinishing || closedNotified) return@postDelayed
-            val probe = JsScripts.buildLoginAndProbeScript(username, password, charName).trim().removeSuffix(";")
+            val probe = JsScripts.buildLoginAndProbeScript(username, password, charName, baseAutoConfig.preferredServer).trim().removeSuffix(";")
             val wrapped = "(function(){ Promise.resolve($probe).then(function(r){ if(r&&r.phase==='IN_GAME') window.__pcInspectInGame=true; }); })();"
             wv.evaluateJavascript(wrapped, null)
             wv.evaluateJavascript("(function(){return window.__pcInspectInGame?'1':'0';})();") { v ->
