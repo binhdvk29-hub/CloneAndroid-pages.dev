@@ -70,7 +70,7 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(preset.afterDailyEnabled)
 
         val normalized = normalizeDoiNguyenLieu(listOf("Bạc", "Đại Hồng Bao", "Đại Hồng Bao", "Kinh Nghiệm"))
-        assertEquals("Đại Hồng Bao", normalized.first())
+        assertEquals(listOf("Bạc", "Đại Hồng Bao", "Kinh Nghiệm"), normalized)
         assertEquals(normalized.distinct().size, normalized.size)
 
         val parsed = parseProxyInput("user1:pass1@103.1.2.3:8080")
@@ -1185,5 +1185,18 @@ class ShiftSchedulerAndStoreTest {
         )
         assertEquals(listOf("bf"), bossManual.toStart.map { it.id })
         assertEquals(1, bossManual.totalEnabled)
+
+        // VN sect normalization, 4-mode Tower & event checklist without __ALL_OTHERS__
+        assertTrue(tpl.contains("effTowerMode === 'CORNER'"))
+        assertTrue(tpl.contains("koDeadElapsed >= 35000"))
+        assertTrue(tpl.contains("wantSaver"))
+        assertTrue(!tpl.contains("rpcBlockedByDhb"))
+        assertTrue(uiJs.contains("dnlCat"))
+        assertTrue(uiJs.contains("SECT_ABBR_VN"))
+        val normTn = com.volam.cloneandroid.data.normalizeSectInfo("T-VLK", "tianren", "Vân Long Kích")
+        assertEquals("TN-VLK", normTn.first)
+        assertEquals("Thiên Nhẫn", normTn.second)
+        assertEquals(listOf("Hồng Bao", "Đại Hồng Bao", "Tiên Thảo Lộ"), com.volam.cloneandroid.data.normalizeDoiNguyenLieu(listOf("__ALL_OTHERS__", "Tiểu Hồng Bao", "Đại Hồng Bao", "Tiên Thảo Lộ")))
+        assertEquals("CORNER", com.volam.cloneandroid.data.normalizeTowerMode("corner"))
     }
 }

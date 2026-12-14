@@ -163,9 +163,11 @@ class ConfigStore(private val dataDir: File) {
                 .replace('đ', 'd').replace('Đ', 'D')
                 .lowercase()
         }
-        val hadDhb = prevAc.doiNguyenLieu.any { fold(it).contains("dai hong bao") }
-        val hasDhb = nextAc.doiNguyenLieu.any { fold(it).contains("dai hong bao") }
-        return !hadDhb && hasDhb
+        val prevSet = prevAc.doiNguyenLieu.map { fold(it) }.filter { it.isNotEmpty() }.toSet()
+        return nextAc.doiNguyenLieu.any { s ->
+            val k = fold(s)
+            k.isNotEmpty() && !prevSet.contains(k)
+        }
     }
 
     fun upsertAccount(input: JSONObject): AccountRecord = synchronized(lock) {
@@ -214,9 +216,7 @@ class ConfigStore(private val dataDir: File) {
         val idx = accounts.indexOfFirst { it.id == accountId }
         if (idx < 0) return@synchronized false
         val cur = accounts[idx]
-        val nextShort = sectShort.trim()
-        val nextSect = sectName.trim()
-        val nextSkill = mainSkill.trim()
+        val (nextShort, nextSect, nextSkill) = normalizeSectInfo(sectShort, sectName, mainSkill)
         if (nextShort.isEmpty() && nextSect.isEmpty() && nextSkill.isEmpty()) return@synchronized false
         val updated = cur.copy(
             sectShort = if (nextShort.isNotEmpty()) nextShort else cur.sectShort,

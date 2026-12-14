@@ -34,7 +34,7 @@ data class AutoConfig(
     val afterDailyFarm: Boolean = true,
     val farmMap: String = "Mạc Bắc Thảo Nguyên",
     val thap: Boolean = false,
-    val thapAfterMode: String = "NORMAL",
+    val thapAfterMode: String = "AUTO",
     val thapNeDon: Boolean = false,
     val thapNeDonStyle: String = "AUTO",
     val thapOrbitSpeed: String = "FAST",
@@ -155,7 +155,7 @@ data class AutoConfig(
             afterDailyFarm = if (patch.has("afterDailyFarm")) patch.optBoolean("afterDailyFarm", afterDailyFarm) else afterDailyFarm,
             farmMap = if (patch.has("farmMap")) patch.optString("farmMap", farmMap) else farmMap,
             thap = if (patch.has("thap")) patch.optBoolean("thap", thap) else thap,
-            thapAfterMode = if (patch.has("thapAfterMode")) patch.optString("thapAfterMode", thapAfterMode) else thapAfterMode,
+            thapAfterMode = normalizeTowerMode(if (patch.has("thapAfterMode")) patch.optString("thapAfterMode", thapAfterMode) else thapAfterMode),
             thapNeDon = if (patch.has("thapNeDon")) patch.optBoolean("thapNeDon", thapNeDon) else thapNeDon,
             thapNeDonStyle = if (patch.has("thapNeDonStyle")) patch.optString("thapNeDonStyle", thapNeDonStyle) else thapNeDonStyle,
             thapOrbitSpeed = mergedOrbitSpeed,
@@ -526,14 +526,18 @@ data class AccountRecord(
             val statsObj = obj.optJSONObject("stats")
             val dpObj = obj.optJSONObject("dailyProgress")
 
+            val rawSectShort = obj.optString("sectShort", existing?.sectShort ?: "").trim()
+            val rawSectName = obj.optString("sectName", existing?.sectName ?: "").trim()
+            val rawMainSkill = obj.optString("mainSkill", existing?.mainSkill ?: "").trim()
+            val normSect = normalizeSectInfo(rawSectShort, rawSectName, rawMainSkill)
             return AccountRecord(
                 id = obj.optString("id", existing?.id ?: UUID.randomUUID().toString()).ifBlank { existing?.id ?: UUID.randomUUID().toString() },
                 username = obj.optString("username", existing?.username ?: "").trim(),
                 password = obj.optString("password", existing?.password ?: ""),
                 charName = obj.optString("charName", existing?.charName ?: "").trim(),
-                sectShort = obj.optString("sectShort", existing?.sectShort ?: "").trim(),
-                sectName = obj.optString("sectName", existing?.sectName ?: "").trim(),
-                mainSkill = obj.optString("mainSkill", existing?.mainSkill ?: "").trim(),
+                sectShort = normSect.first,
+                sectName = normSect.second,
+                mainSkill = normSect.third,
                 role = role,
                 mainAccountId = obj.optString("mainAccountId", existing?.mainAccountId ?: "").trim(),
                 proxyGroupId = obj.optString("proxyGroupId", existing?.proxyGroupId ?: "direct").trim().ifBlank { "direct" },
@@ -777,32 +781,58 @@ fun normalizeDoiNguyenLieuJson(rawVal: Any?): List<String> {
     return normalizeDoiNguyenLieu(rawList)
 }
 
+fun normalizeTowerMode(rawMode: String?, fallback: String = "AUTO"): String {
+    val m = (rawMode ?: "").uppercase().trim()
+    return if (m in listOf("AUTO", "NORMAL", "ORBIT", "CORNER")) m else fallback
+}
+
+private val SECT_ALIAS_LIST = listOf(
+    Triple("TL", "Thiếu Lâm", listOf("thieu lam", "shaolin", "sl")),
+    Triple("TV", "Thiên Vương", listOf("thien vuong", "tianwang", "tw")),
+    Triple("ĐM", "Đường Môn", listOf("duong mon", "tangmen", "tm", "dm")),
+    Triple("NĐ", "Ngũ Độc", listOf("ngu doc", "wudu", "nd")),
+    Triple("NM", "Nga Mi", listOf("nga mi", "nga my", "emei", "em", "nm")),
+    Triple("TY", "Thúy Yên", listOf("thuy yen", "cuiyan", "cy", "ty")),
+    Triple("CB", "Cái Bang", listOf("cai bang", "gaibang", "gb", "cb")),
+    Triple("TN", "Thiên Nhẫn", listOf("thien nhan", "tianren", "tr", "tn")),
+    Triple("VĐ", "Võ Đang", listOf("vo dang", "wudang", "wd", "vd")),
+    Triple("CL", "Côn Lôn", listOf("con lon", "con luan", "kunlun", "kl", "cl")),
+    Triple("HS", "Hoa Sơn", listOf("hoa son", "huashan", "hs"))
+)
+
+fun normalizeSectInfo(sectShort: String = "", sectName: String = "", mainSkill: String = ""): Triple<String, String, String> {
+    val cleanShort = sectShort.trim()
+    val cleanSect = sectName.trim()
+    val cleanSkill = mainSkill.trim()
+    val fName = normNoAccent(cleanSect).replace(Regex("[^a-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+    var matched = SECT_ALIAS_LIST.firstOrNull { (_, _, keys) ->
+        fName.isNotEmpty() && keys.any { k -> fName == k || (k.length >= 4 && fName.contains(k)) }
+    }
+    val fShortLeft = normNoAccent(cleanShort.substringBefore('-')).replace(Regex("[^a-z0-9\\s]"), " ").trim()
+    if (matched == null && fShortLeft.isNotEmpty()) {
+        matched = SECT_ALIAS_LIST.firstOrNull { (_, _, keys) -> keys.any { k -> fShortLeft == k } }
+    }
+    val finalSect = matched?.second ?: cleanSect
+    val finalShort = if (matched != null) {
+        val skPart = if (cleanShort.contains('-')) cleanShort.substringAfter('-').trim() else ""
+        if (skPart.isNotEmpty()) "${matched.first}-$skPart" else matched.first
+    } else cleanShort
+    return Triple(finalShort, finalSect, cleanSkill)
+}
+
 fun normalizeDoiNguyenLieu(list: List<String>): List<String> {
     val seen = HashSet<String>()
-    val priorityFirst = ArrayList<String>()
-    val middle = ArrayList<String>()
-    var hasAllOthers = false
+    val out = ArrayList<String>(list.size)
 
     for (entry in list) {
         val label = entry.trim()
-        if (label.isEmpty()) continue
-        if (label == "*" || label == "__ALL_OTHERS__") {
-            hasAllOthers = true
-            continue
-        }
-        val key = normNoAccent(label)
+        if (label.isEmpty() || label == "*" || label == "__ALL_OTHERS__") continue
+        val rawKey = normNoAccent(label)
+        val key = if (rawKey == "tieu hong bao") "hong bao" else rawKey
         if (key.isEmpty() || seen.contains(key)) continue
         seen.add(key)
-        if (key == "dai hong bao" || key.contains("dai hong bao")) {
-            priorityFirst.add(label)
-        } else {
-            middle.add(label)
-        }
+        out.add(if (rawKey == "tieu hong bao") "Hồng Bao" else label)
     }
-    val out = ArrayList<String>(priorityFirst.size + middle.size + 1)
-    out.addAll(priorityFirst)
-    out.addAll(middle)
-    if (hasAllOthers) out.add("__ALL_OTHERS__")
     return out
 }
 

@@ -37,6 +37,7 @@ import com.volam.cloneandroid.data.ProxyGroup
 import com.volam.cloneandroid.data.TransferConfig
 import com.volam.cloneandroid.data.WorkerRuntimeState
 import com.volam.cloneandroid.data.normNoAccent
+import com.volam.cloneandroid.data.normalizeSectInfo
 import com.volam.cloneandroid.server.LocalDashboardServer
 import com.volam.cloneandroid.ui.InspectActivity
 import com.volam.cloneandroid.ui.MainActivity
@@ -620,13 +621,14 @@ class CoordinatorService : Service() {
                         logMsg(accountId, "🔧 [${accTel.username}] Đồng bộ lại HĐ ngày từ server: còn [${incReasons.joinToString(", ")}] (gỡ Xong ngày ảo)!", "warn")
                     }
                 }
-                val nextShort = d.optString("sectShort", "").trim()
-                val nextSect = d.optString("sectName", "").trim()
-                val nextSkill = d.optString("mainSkill", "").trim()
-                if (nextShort.isNotEmpty()) rt.sectShort = nextShort
-                if (nextSect.isNotEmpty()) rt.sectName = nextSect
-                if (nextSkill.isNotEmpty()) rt.mainSkill = nextSkill
-                if (nextShort.isNotEmpty() || nextSect.isNotEmpty() || nextSkill.isNotEmpty()) {
+                val rawShort = d.optString("sectShort", "").trim()
+                val rawSect = d.optString("sectName", "").trim()
+                val rawSkill = d.optString("mainSkill", "").trim()
+                if (rawShort.isNotEmpty() || rawSect.isNotEmpty() || rawSkill.isNotEmpty()) {
+                    val (nextShort, nextSect, nextSkill) = normalizeSectInfo(rawShort, rawSect, rawSkill)
+                    if (nextShort.isNotEmpty()) rt.sectShort = nextShort
+                    if (nextSect.isNotEmpty()) rt.sectName = nextSect
+                    if (nextSkill.isNotEmpty()) rt.mainSkill = nextSkill
                     store.updateAccountSect(accountId, nextShort, nextSect, nextSkill)
                 }
                 val smartTgdState = d.optString("smartTgdState", "").trim()
