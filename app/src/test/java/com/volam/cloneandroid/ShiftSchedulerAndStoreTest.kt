@@ -1203,5 +1203,7 @@ class ShiftSchedulerAndStoreTest {
         assertTrue(uiHtml.contains(".st-b") && uiHtml.contains(".dot.b"))
         assertTrue(uiHtml.contains(".st-p") && uiHtml.contains(".dot.p"))
         assertTrue(uiJs.contains("dot: 'b', cls: 'st-b'") && uiJs.contains("dot: 'r', cls: 'st-r', label: 'đang vào game"))
+        assertTrue(tpl.contains("readGuildMembershipStatus"))
+        assertTrue(tpl.contains("notInGuild"))
     }
 }
