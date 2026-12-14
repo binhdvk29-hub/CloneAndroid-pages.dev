@@ -1198,5 +1198,10 @@ class ShiftSchedulerAndStoreTest {
         assertEquals("Thiên Nhẫn", normTn.second)
         assertEquals(listOf("Hồng Bao", "Đại Hồng Bao", "Tiên Thảo Lộ"), com.volam.cloneandroid.data.normalizeDoiNguyenLieu(listOf("__ALL_OTHERS__", "Tiểu Hồng Bao", "Đại Hồng Bao", "Tiên Thảo Lộ")))
         assertEquals("CORNER", com.volam.cloneandroid.data.normalizeTowerMode("corner"))
+
+        val uiHtml = listOf(File("app/src/main/assets/ui/index.html"), File("src/main/assets/ui/index.html")).first { it.exists() }.readText(Charsets.UTF_8)
+        assertTrue(uiHtml.contains(".st-b") && uiHtml.contains(".dot.b"))
+        assertTrue(uiHtml.contains(".st-p") && uiHtml.contains(".dot.p"))
+        assertTrue(uiJs.contains("dot: 'b', cls: 'st-b'") && uiJs.contains("dot: 'r', cls: 'st-r', label: 'đang vào game"))
     }
 }
