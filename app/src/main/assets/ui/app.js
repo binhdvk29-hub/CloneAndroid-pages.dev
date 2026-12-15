@@ -340,6 +340,7 @@ function buildActivitySummary(acc) {
 function renderTableAndSummary() {
   if (activeRowDrag) return;
   const accounts = state.accounts || [];
+  const vnDate = state.queueSummary?.vnDate || '';
   const listWrap = document.getElementById('listWrap');
   const prevScroll = listWrap ? listWrap.scrollTop : 0;
 
@@ -2215,11 +2216,13 @@ document.getElementById('btnExitApp').onclick = async () => {
 };
 
 // Live SSE Connection
+let sseDisconnectedSince = 0;
 function connectEvents() {
   try { if (window.__es) window.__es.close(); } catch {}
   const es = new EventSource('/api/events');
   window.__es = es;
   es.addEventListener('state', (ev) => {
+    sseDisconnectedSince = 0;
     try {
       state = JSON.parse(ev.data);
       if (!dirtySettings) draftSettings = cloneJson(state.settings, {});
@@ -2234,17 +2237,40 @@ function connectEvents() {
       renderLogs();
     } catch {}
   });
-  es.onerror = () => { es.close(); setTimeout(connectEvents, 2500); };
+  es.onerror = () => {
+    es.close();
+    if (!sseDisconnectedSince) sseDisconnectedSince = Date.now();
+    const tag = String(document.activeElement?.tagName || '').toUpperCase();
+    const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (!isTyping && Date.now() - sseDisconnectedSince >= 45000) {
+      location.reload();
+      return;
+    }
+    setTimeout(connectEvents, 2500);
+  };
 }
 
-api('/api/state').then((s) => {
-  state = s;
-  resetDraftSettings();
-  renderAll({ forceTab: true });
-  connectEvents();
-  refreshUpdateStatus(false);
-  setInterval(() => refreshUpdateStatus(false), 900000);
-}).catch(console.error);
+let bootRetryTimer = null;
+function bootInitialState() {
+  api('/api/state').then((s) => {
+    state = s;
+    resetDraftSettings();
+    renderAll({ forceTab: true });
+    window.__vlmUiReady = true;
+    try { sessionStorage.removeItem('vlm_boot_reload_cnt'); } catch {}
+    connectEvents();
+    refreshUpdateStatus(false);
+    setInterval(() => refreshUpdateStatus(false), 900000);
+  }).catch((err) => {
+    console.error(err);
+    const sb = document.getElementById('statusBarLeft');
+    if (sb && !window.__vlmUiReady) sb.textContent = 'Đang kết nối lại dữ liệu…';
+    if (!bootRetryTimer) {
+      bootRetryTimer = setTimeout(() => { bootRetryTimer = null; bootInitialState(); }, 2500);
+    }
+  });
+}
+bootInitialState();
 
 // Chế độ Treo máy tối màn hình toàn App
 (function initSleepOverlay() {
