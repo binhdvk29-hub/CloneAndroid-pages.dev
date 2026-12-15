@@ -1389,6 +1389,22 @@ class ShiftSchedulerAndStoreTest {
             )
             assertTrue(bossAllOnline.pendingQueueIds.isEmpty())
             assertTrue(bossAllOnline.toStop.isEmpty())
+
+            // GitHubUpdater web fallback parsing (HTTP 403 bypass)
+            val parsedTag = com.volam.cloneandroid.core.GitHubUpdater.extractTagFromLocation(
+                "https://github.com/binhdvk29-hub/CloneAndroid-pages.dev/releases/tag/v1.2.16"
+            )
+            assertEquals("v1.2.16", parsedTag)
+            assertTrue(com.volam.cloneandroid.core.GitHubUpdater.evaluateReleaseUpdate("v1.2.16", "1.2.15", "v1.2.15"))
+            val parsedAssets = com.volam.cloneandroid.core.GitHubUpdater.extractWebReleaseAssets(
+                "<a href=\"/binhdvk29-hub/CloneAndroid-pages.dev/releases/download/v1.2.16/CloneAndroid-v1.2.16.apk\">APK</a>" +
+                    "<a href=\"/binhdvk29-hub/CloneAndroid-pages.dev/releases/download/v1.2.16/js-bundle.zip\">JS</a>",
+                "binhdvk29-hub/CloneAndroid-pages.dev",
+                "v1.2.16"
+            )
+            assertEquals("https://github.com/binhdvk29-hub/CloneAndroid-pages.dev/releases/download/v1.2.16/CloneAndroid-v1.2.16.apk", parsedAssets["apkUrl"])
+            assertEquals("CloneAndroid-v1.2.16.apk", parsedAssets["apkName"])
+            assertEquals("js-bundle.zip", parsedAssets["jsName"])
         } finally {
             dir.deleteRecursively()
         }

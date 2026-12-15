@@ -2090,9 +2090,15 @@ async function refreshUpdateStatus(force = false) {
       if (st.hasGithubUpdate) {
         btn.classList.add('success');
         btn.textContent = `🔄 Có bản mới (${st.githubTargetId})!`;
+        btn.title = st.githubNotes || 'Bấm để cập nhật từ GitHub';
+      } else if (st.githubError) {
+        btn.classList.remove('success');
+        btn.textContent = '⚠ Lỗi kiểm tra GitHub';
+        btn.title = st.githubError;
       } else {
         btn.classList.remove('success');
         btn.textContent = '🔄 Cập nhật GitHub';
+        btn.title = 'Kiểm tra và cập nhật phiên bản mới từ GitHub';
       }
     }
     return st;
@@ -2105,8 +2111,11 @@ document.getElementById('btnUpdateApp').onclick = async () => {
   try {
     const st = await refreshUpdateStatus(true);
     if (!st || !st.hasGithubUpdate) {
-      const errNote = st?.githubError ? `\n(${st.githubError})` : '';
-      alert(`Đang chạy bản mới nhất (${st?.currentReleaseTag || st?.currentVersion || 'dev'}) từ GitHub (${st?.githubRepo || ''}).${errNote}`);
+      if (st?.githubError) {
+        alert(`Không kiểm tra được bản cập nhật từ GitHub (${st?.currentReleaseTag || st?.currentVersion || 'dev'}).\nLý do: ${st.githubError}`);
+      } else {
+        alert(`Đang chạy bản mới nhất (${st?.currentReleaseTag || st?.currentVersion || 'dev'}) từ GitHub (${st?.githubRepo || ''}).`);
+      }
       return;
     }
     const kindDesc = st.githubSource === 'apk'
@@ -2168,7 +2177,7 @@ api('/api/state').then((s) => {
   renderAll({ forceTab: true });
   connectEvents();
   refreshUpdateStatus(false);
-  setInterval(() => refreshUpdateStatus(false), 300000);
+  setInterval(() => refreshUpdateStatus(false), 900000);
 }).catch(console.error);
 
 // Chế độ Treo máy tối màn hình toàn App

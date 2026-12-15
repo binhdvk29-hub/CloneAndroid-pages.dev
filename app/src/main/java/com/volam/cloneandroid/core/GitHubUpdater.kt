@@ -43,6 +43,52 @@ class GitHubUpdater(
             val cmp = compareSemver(cleanRemote, currentVer) ?: return (cleanRemote != currentTag.trim())
             return cmp > 0
         }
+
+        private val TAG_FROM_LOC_RE = Regex("/releases/tag/([^/?#]+)", RegexOption.IGNORE_CASE)
+        private val HREF_ASSET_RE = Regex("href\\s*=\\s*[\"']([^\"']*/releases/download/[^\"']+)[\"']", RegexOption.IGNORE_CASE)
+
+        fun extractTagFromLocation(location: String): String {
+            val m = TAG_FROM_LOC_RE.find(location.trim()) ?: return ""
+            return try {
+                java.net.URLDecoder.decode(m.groupValues[1], "UTF-8").trim()
+            } catch (_: Exception) {
+                m.groupValues[1].trim()
+            }
+        }
+
+        fun extractWebReleaseAssets(html: String, repo: String, tag: String): Map<String, String> {
+            var apkUrl = ""
+            var apkName = ""
+            var jsUrl = ""
+            var jsName = ""
+            for (m in HREF_ASSET_RE.findAll(html)) {
+                val rawHref = m.groupValues[1].trim()
+                val absUrl = if (rawHref.startsWith("http", ignoreCase = true)) {
+                    rawHref
+                } else {
+                    "https://github.com${if (rawHref.startsWith("/")) "" else "/"}$rawHref"
+                }
+                val fileName = try {
+                    java.net.URLDecoder.decode(absUrl.substringBefore('?').substringAfterLast('/'), "UTF-8")
+                } catch (_: Exception) {
+                    absUrl.substringBefore('?').substringAfterLast('/')
+                }
+                if (fileName.endsWith(".apk", ignoreCase = true) && apkUrl.isEmpty()) {
+                    apkUrl = absUrl
+                    apkName = fileName
+                } else if (fileName.equals("js-bundle.zip", ignoreCase = true) && jsUrl.isEmpty()) {
+                    jsUrl = absUrl
+                    jsName = fileName
+                }
+            }
+            if (apkUrl.isEmpty() && jsUrl.isEmpty() && tag.isNotBlank()) {
+                val encTag = try { java.net.URLEncoder.encode(tag, "UTF-8").replace("+", "%20") } catch (_: Exception) { tag }
+                val cleanVer = tag.removePrefix("v").removePrefix("V")
+                apkUrl = "https://github.com/$repo/releases/download/$encTag/CloneAndroid-v$cleanVer.apk"
+                apkName = "CloneAndroid-v$cleanVer.apk"
+            }
+            return mapOf("apkUrl" to apkUrl, "apkName" to apkName, "jsUrl" to jsUrl, "jsName" to jsName)
+        }
     }
 
     private val metaFile = File(context.filesDir, "js-override/meta.json")
@@ -68,16 +114,24 @@ class GitHubUpdater(
         metaFile.writeText(meta.toString(2), Charsets.UTF_8)
     }
 
-    private fun httpGetString(urlStr: String, timeoutMs: Int = 10_000): Pair<Int, String> {
+    private fun httpGetString(
+        urlStr: String,
+        timeoutMs: Int = 10_000,
+        accept: String = "application/vnd.github+json",
+        followRedirects: Boolean = true
+    ): Pair<Int, String> {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
-            instanceFollowRedirects = true
-            setRequestProperty("Accept", "application/vnd.github+json")
+            instanceFollowRedirects = followRedirects
+            setRequestProperty("Accept", accept)
             setRequestProperty("User-Agent", "CloneAndroid-Updater/${BuildConfig.VERSION_NAME}")
         }
         return try {
             val code = conn.responseCode
+            if (!followRedirects && code in 300..399) {
+                return code to (conn.getHeaderField("Location") ?: "")
+            }
             val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: ByteArrayInputStream(ByteArray(0)))
             val body = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             code to body
@@ -122,7 +176,7 @@ class GitHubUpdater(
         val curJsVer = if (sameApkMeta) instMeta.optString("jsBuildId", curVer) else curVer
 
         val now = System.currentTimeMillis()
-        if (forceRemote || now - cachedAtMs >= 5 * 60_000L || !cachedRemote.has("githubTargetId")) {
+        if (forceRemote || now - cachedAtMs >= 15 * 60_000L || !cachedRemote.has("githubTargetId")) {
             cachedRemote = checkGithubRemote(repo, branch, curVer, curTag, curSha)
             cachedAtMs = now
         }
@@ -209,6 +263,42 @@ class GitHubUpdater(
         } catch (err: Exception) {
             releaseErr = err.message ?: "Lỗi kết nối GitHub Release"
         }
+
+        // Web redirect + expanded_assets fallback when api.github.com returns 403/429 rate-limit or fails
+        try {
+            val (wCode, locOrBody) = httpGetString(
+                "https://github.com/$repo/releases/latest",
+                timeoutMs = 10_000,
+                accept = "text/html",
+                followRedirects = false
+            )
+            val tag = if (wCode in 300..399) extractTagFromLocation(locOrBody) else extractTagFromLocation(locOrBody)
+            if (tag.isNotEmpty()) {
+                if (!evaluateReleaseUpdate(tag, curVer, curTag)) {
+                    return out
+                }
+                val encTag = try { java.net.URLEncoder.encode(tag, "UTF-8").replace("+", "%20") } catch (_: Exception) { tag }
+                val expHtml = try {
+                    val (eCode, eBody) = httpGetString("https://github.com/$repo/releases/expanded_assets/$encTag", 10_000, "text/html", true)
+                    if (eCode in 200..299) eBody else ""
+                } catch (_: Exception) { "" }
+                val parsed = extractWebReleaseAssets(expHtml, repo, tag)
+                val apkUrl = parsed["apkUrl"].orEmpty()
+                val apkName = parsed["apkName"].orEmpty()
+                val jsUrl = parsed["jsUrl"].orEmpty()
+                val jsName = parsed["jsName"].orEmpty()
+                if (apkUrl.isNotEmpty() || jsUrl.isNotEmpty()) {
+                    val useApk = apkUrl.isNotEmpty()
+                    out.put("hasGithubUpdate", true)
+                    out.put("githubSource", if (useApk) "apk" else "js_bundle")
+                    out.put("githubTargetId", tag)
+                    out.put("githubDownloadUrl", if (useApk) apkUrl else jsUrl)
+                    out.put("githubAssetName", if (useApk) apkName else jsName)
+                    out.put("githubNotes", "Clone Android pages.dev $tag")
+                    return out
+                }
+            }
+        } catch (_: Exception) {}
 
         // Branch commit fallback for hot JS update
         try {
