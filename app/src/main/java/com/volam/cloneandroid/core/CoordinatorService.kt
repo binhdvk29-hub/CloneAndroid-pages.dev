@@ -1622,7 +1622,12 @@ class CoordinatorService : Service() {
         scope.launch {
             runSchedulerStep()
         }
-        logMsg(null, "Đã khởi động điều phối Cuốn Chiếu + Boss HK (<= 8 acc/IP)")
+        val modeDesc = if (settings.schedulerMode == "KEEP_ALL_RUNNING") {
+            "Đã khởi động điều phối Duy trì chạy tất cả các acc (tôn trọng trần IP & tab)"
+        } else {
+            "Đã khởi động điều phối Cuốn Chiếu + Boss HK (<= 8 acc/IP)"
+        }
+        logMsg(null, modeDesc)
         emitState()
     }
 
@@ -1766,6 +1771,7 @@ class CoordinatorService : Service() {
                 val maxFightMin = settings.bossHkMaxFightMinutes.coerceAtLeast(0)
                 val maxFightMs = maxFightMin * 60_000L
                 val stopIds = wavePlan.toStop.map { it.id }.toSet()
+                val hasOfflineWaiting = wavePlan.pendingQueueIds.isNotEmpty()
 
                 for (acc in activeNonPaused) {
                     val rt = runtimeFor(acc.id)
@@ -1783,12 +1789,12 @@ class CoordinatorService : Service() {
                         store.markAccountBossSlotDone(acc.id, bossWin.slotId, vnClock.vnDate)
                         recordBossKillDuration(bossWin.slotId, rt, vnClock.vnDate)
                     }
-                    val timedOutFight = maxFightMin > 0 && bossWin.phase == "FIGHT" && wavePlan.pendingCount > 0 &&
+                    val timedOutFight = maxFightMin > 0 && hasOfflineWaiting && bossWin.phase == "FIGHT" && wavePlan.pendingCount > 0 &&
                         rt.bossSlotStartedAt > 0L && (System.currentTimeMillis() - rt.bossSlotStartedAt) >= maxFightMs
                     if (timedOutFight) {
                         bossTimedOutIds.add(acc.id)
                     }
-                    if ((clearedDb || timedOutFight || stopIds.contains(acc.id)) && wavePlan.pendingCount > 0) {
+                    if ((clearedDb || timedOutFight || stopIds.contains(acc.id)) && hasOfflineWaiting) {
                         // Trong 30p Boss HK: xong Boss là out ngay nhường slot (kể cả Giữ chạy & MAIN), KHÔNG gửi Thư làm trễ slot
                         rt.finishingOut = true
                         stopAccount(acc.id, gracefulLogout = true, allowUyThac = false)
@@ -1831,7 +1837,7 @@ class CoordinatorService : Service() {
             bossTimedOutIds.clear()
             bossTimedOutSlotId = ""
             logMsg(null, "✅ Kết thúc khung giờ Boss HK → quét lại nhật ký ngày, mở lại acc Giữ chạy & các acc chưa xong việc ngày")
-            if (settings.schedulerMode != "FIXED_SHIFT" || settings.smartScale8to16) {
+            if (settings.schedulerMode == "DYNAMIC_QUEUE" || (settings.schedulerMode == "FIXED_SHIFT" && settings.smartScale8to16)) {
                 val pausedNow = getPausedIdsSet()
                 for (acc in store.listAccounts()) {
                     if (pausedNow.contains(acc.id)) continue
@@ -1889,7 +1895,8 @@ class CoordinatorService : Service() {
             return
         }
 
-        // DYNAMIC_QUEUE
+        // DYNAMIC_QUEUE & KEEP_ALL_RUNNING
+        val isKeepAllMode = settings.schedulerMode == "KEEP_ALL_RUNNING"
         val maxTabs = settings.maxConcurrentTabs
         if (maxTabs > 0) {
             val runningAll = getRunningAccountsList()
@@ -1944,8 +1951,8 @@ class CoordinatorService : Service() {
                 continue
             }
 
-            if (acc.role == "MAIN" && !settings.mainYieldSlotWhenDone) continue
-            if (acc.keepRunningAfterDaily && acc.dailyProgress.farmDoneDate == vnClock.vnDate && (!accountWantsTower(acc) || acc.dailyProgress.towerDoneDate == vnClock.vnDate)) continue
+            if (acc.role == "MAIN" && (isKeepAllMode || !settings.mainYieldSlotWhenDone)) continue
+            if ((isKeepAllMode || acc.keepRunningAfterDaily) && acc.dailyProgress.farmDoneDate == vnClock.vnDate && (!accountWantsTower(acc) || acc.dailyProgress.towerDoneDate == vnClock.vnDate)) continue
 
             val evalRes = evaluateAccountFarmDone(acc, rt, settings, vnClock.vnDate, deferTower = deferTower)
             val dhbSettled = rt.dhbDoneSeenAt == 0L || (System.currentTimeMillis() - rt.dhbDoneSeenAt) >= 15_000L
@@ -1966,16 +1973,17 @@ class CoordinatorService : Service() {
                         rt.finishingOut = true
                         if (acc.transferConfig.enabled) runTransferForAccount(acc.id)
                         store.markAccountFarmDone(acc.id, vnClock.vnDate)
-                        if (acc.keepRunningAfterDaily) {
+                        if (isKeepAllMode || acc.keepRunningAfterDaily) {
                             rt.finishingOut = false
-                            logMsg(acc.id, "📌 [${acc.username}] Đã xong HĐ ngày & dồn Thư → GIỮ CHẠY tiếp!", "success")
+                            val kMsg = if (isKeepAllMode) "DUY TRÌ CHẠY tất cả!" else "GIỮ CHẠY tiếp!"
+                            logMsg(acc.id, "📌 [${acc.username}] Đã xong HĐ ngày & dồn Thư → $kMsg", "success")
                             continue
                         }
                         logMsg(acc.id, "✅ [${acc.username}] Xong HĐ ngày → nhường slot cho $pendingDailyCount acc còn HĐ ngày (sẽ Leo Tháp ở Pha 2)!", "success")
                         stopAccount(acc.id, gracefulLogout = true)
                     }
                     "DEFER_TGD_12H" -> {
-                        if (acc.keepRunningAfterDaily) continue
+                        if (isKeepAllMode || acc.keepRunningAfterDaily) continue
                         rt.finishingOut = true
                         val nextNoon = nextNoonVnMs(System.currentTimeMillis())
                         store.updateAccountSmartTgd(
@@ -1988,19 +1996,20 @@ class CoordinatorService : Service() {
                         stopAccount(acc.id, gracefulLogout = true)
                     }
                     "DEFER_ONLY_TOWER" -> {
-                        if (acc.keepRunningAfterDaily) continue
+                        if (isKeepAllMode || acc.keepRunningAfterDaily) continue
                         rt.finishingOut = true
                         logMsg(acc.id, "⏸ [${acc.username}] Chỉ Leo Tháp → tạm nhường slot cho Pha 1 (HĐ ngày)!")
                         stopAccount(acc.id, gracefulLogout = true)
                     }
                     "TOWER_COMPLETE" -> {
                         store.markAccountTowerDone(acc.id, vnClock.vnDate)
-                        if (acc.keepRunningAfterDaily) {
+                        if (isKeepAllMode || acc.keepRunningAfterDaily) {
                             rt.finishingOut = true
                             try {
                                 if (acc.transferConfig.enabled) runTransferForAccount(acc.id)
                                 store.markAccountFarmDone(acc.id, vnClock.vnDate)
-                                logMsg(acc.id, "🏆 [${acc.username}] Hoàn thành 1000 tầng Tháp → GIỮ CHẠY tiếp!", "success")
+                                val kMsg = if (isKeepAllMode) "DUY TRÌ CHẠY tất cả!" else "GIỮ CHẠY tiếp!"
+                                logMsg(acc.id, "🏆 [${acc.username}] Hoàn thành 1000 tầng Tháp → $kMsg", "success")
                             } finally {
                                 rt.finishingOut = false
                             }
@@ -2014,12 +2023,13 @@ class CoordinatorService : Service() {
                         stopAccount(acc.id, gracefulLogout = true)
                     }
                     else -> {
-                        if (acc.keepRunningAfterDaily) {
+                        if (isKeepAllMode || acc.keepRunningAfterDaily) {
                             rt.finishingOut = true
                             try {
                                 if (acc.transferConfig.enabled) runTransferForAccount(acc.id)
                                 store.markAccountFarmDone(acc.id, vnClock.vnDate)
-                                logMsg(acc.id, "📌 [${acc.username}] Hoàn tất tất cả hoạt động ngày (${evalRes.reason}) & đã dồn Thư → GIỮ CHẠY tiếp (không out)!", "success")
+                                val kMsg = if (isKeepAllMode) "DUY TRÌ CHẠY tất cả (không out)!" else "GIỮ CHẠY tiếp (không out)!"
+                                logMsg(acc.id, "📌 [${acc.username}] Hoàn tất tất cả hoạt động ngày (${evalRes.reason}) & đã dồn Thư → $kMsg", "success")
                             } finally {
                                 rt.finishingOut = false
                             }
@@ -2035,7 +2045,7 @@ class CoordinatorService : Service() {
             }
         }
 
-        if (!deferTower) {
+        if (!deferTower && !isKeepAllMode) {
             val pausedSwap = getPausedIdsSet()
             val runningSwap = getRunningAccountsList().filter { !pausedSwap.contains(it.id) }
             val swapPlan = selectTowerSpeedSwapPlan(

@@ -798,12 +798,13 @@ fun selectNextAccountsForDynamicQueue(
     val remainingTodayCount = accounts.count { !manualPausedIds.contains(it.id) && accountNeedsPhase1Daily(it, vnDate) }
     val evalInfo = computeTowerSpeedEvaluation(accounts, vnDate, nowMs)
     val inTowerPhase = remainingTodayCount == 0
+    val isKeepAll = settings.schedulerMode == "KEEP_ALL_RUNNING"
     val vnClock = getVnClock(nowMs)
     val eligibleIdle = accounts.filter {
         if (!it.enabled || activeIds.contains(it.id) || manualPausedIds.contains(it.id)) return@filter false
         if ((ipCooldownUntil[it.id] ?: 0L) > nowMs) return@filter false
         val defUntil = it.dailyProgress.tgdDeferredUntilMs
-        if (!it.keepRunningAfterDaily && defUntil > nowMs) return@filter false
+        if (!isKeepAll && !it.keepRunningAfterDaily && defUntil > nowMs) return@filter false
         true
     }
     val seen = HashSet<String>()
@@ -877,6 +878,14 @@ fun selectNextAccountsForDynamicQueue(
         seen.add(item.value.id)
         ordered.add(QueuedStartItem(item.value, mailSweepOnly = false))
     }
+    // 6. KEEP_ALL_RUNNING: lấp đầy toàn bộ các acc đang bật còn lại (trừ manualPausedIds) tới trần IP & tab máy
+    if (isKeepAll) {
+        for (acc in eligibleIdle) {
+            if (seen.contains(acc.id)) continue
+            seen.add(acc.id)
+            ordered.add(QueuedStartItem(acc, mailSweepOnly = false))
+        }
+    }
 
     val toStart = mutableListOf<QueuedStartItem>()
     for (item in ordered) {
@@ -904,6 +913,9 @@ fun selectTowerSpeedSwapPlan(
     towerSlowCooldownUntil: Map<String, Long> = emptyMap(),
     nowMs: Long = System.currentTimeMillis()
 ): TowerSwapPlan {
+    if (settings.schedulerMode == "KEEP_ALL_RUNNING") {
+        return TowerSwapPlan(emptyList())
+    }
     val evalInfo = computeTowerSpeedEvaluation(accounts, vnDate, nowMs)
     if (!evalInfo.evalReady) {
         return TowerSwapPlan(emptyList())
@@ -1147,6 +1159,7 @@ fun computeQueueOrderPreviewJson(
             a.role == "MAIN" && item.mailSweepOnly -> "MAIN_MAIL"
             a.keepRunningAfterDaily -> "PINNED"
             isPhase2Tower -> "TOWER"
+            settings.schedulerMode == "KEEP_ALL_RUNNING" && !accountNeedsPhase1Daily(a, vnDate) -> "KEEP_ALL"
             else -> "DAILY"
         }
         dailyQueue.put(JSONObject().apply {

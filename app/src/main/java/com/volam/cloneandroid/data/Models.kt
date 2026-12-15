@@ -682,7 +682,7 @@ data class AppSettings(
             shiftRotationEnabled = if (patch.has("shiftRotationEnabled")) patch.optBoolean("shiftRotationEnabled", shiftRotationEnabled) else shiftRotationEnabled,
             shiftDurationMinutes = (if (patch.has("shiftDurationMinutes")) patch.optInt("shiftDurationMinutes", shiftDurationMinutes) else shiftDurationMinutes).coerceIn(10, 720),
             autoSwitchWhenDailyDone = if (patch.has("autoSwitchWhenDailyDone")) patch.optBoolean("autoSwitchWhenDailyDone", autoSwitchWhenDailyDone) else autoSwitchWhenDailyDone,
-            schedulerMode = if (rawMode == "FIXED_SHIFT") "FIXED_SHIFT" else "DYNAMIC_QUEUE",
+            schedulerMode = if (rawMode in listOf("FIXED_SHIFT", "KEEP_ALL_RUNNING")) rawMode else "DYNAMIC_QUEUE",
             mainYieldSlotWhenDone = if (patch.has("mainYieldSlotWhenDone")) patch.optBoolean("mainYieldSlotWhenDone", mainYieldSlotWhenDone) else mainYieldSlotWhenDone,
             maxMinutesPerAccount = (if (patch.has("maxMinutesPerAccount")) patch.optInt("maxMinutesPerAccount", maxMinutesPerAccount) else maxMinutesPerAccount).coerceIn(15, 720),
             bossHkSchedulerEnabled = if (patch.has("bossHkSchedulerEnabled")) patch.optBoolean("bossHkSchedulerEnabled", bossHkSchedulerEnabled) else bossHkSchedulerEnabled,

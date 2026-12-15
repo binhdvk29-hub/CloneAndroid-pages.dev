@@ -1318,4 +1318,79 @@ class ShiftSchedulerAndStoreTest {
             try { echoServer.close() } catch (_: Throwable) {}
         }
     }
+
+    @Test
+    fun keepAllRunningRespectsCapsAndManualPauseAndBossOverflow() {
+        val dir = java.nio.file.Files.createTempDirectory("clone-android-keepall-").toFile()
+        try {
+            val store = ConfigStore(dir)
+            store.load()
+            val updated = store.updateSettings(org.json.JSONObject().put("schedulerMode", "KEEP_ALL_RUNNING"))
+            assertEquals("KEEP_ALL_RUNNING", updated.schedulerMode)
+
+            val vnDate = "2026-12-15"
+            val futureNoon = System.currentTimeMillis() + 3_600_000L
+            val accounts = listOf(
+                AccountRecord(id = "m1", username = "main1", password = "1", role = "MAIN", enabled = true, proxyGroupId = "direct", dailyProgress = DailyProgress(farmDoneDate = vnDate)),
+                AccountRecord(id = "c1", username = "c1", password = "1", role = "CLONE", enabled = true, proxyGroupId = "direct", dailyProgress = DailyProgress(farmDoneDate = vnDate, tgdDeferredUntilMs = futureNoon)),
+                AccountRecord(id = "c2", username = "c2", password = "1", role = "CLONE", enabled = true, proxyGroupId = "direct", dailyProgress = DailyProgress(farmDoneDate = vnDate)),
+                AccountRecord(id = "c3_paused", username = "c3_paused", password = "1", role = "CLONE", enabled = true, proxyGroupId = "direct")
+            )
+
+            val planCap2 = selectNextAccountsForDynamicQueue(
+                accounts = accounts,
+                runningIds = emptySet(),
+                pausedIds = emptySet(),
+                proxyGroups = emptyList(),
+                settings = updated.copy(maxAccountsPerIp = 8, maxConcurrentTabs = 2),
+                vnDate = vnDate,
+                manualPausedIds = setOf("c3_paused")
+            )
+            assertEquals(listOf("m1", "c1"), planCap2.toStart.map { it.account.id })
+
+            val planAll = selectNextAccountsForDynamicQueue(
+                accounts = accounts,
+                runningIds = emptySet(),
+                pausedIds = emptySet(),
+                proxyGroups = emptyList(),
+                settings = updated.copy(maxAccountsPerIp = 8, maxConcurrentTabs = 8),
+                vnDate = vnDate,
+                manualPausedIds = setOf("c3_paused")
+            )
+            assertEquals(listOf("m1", "c1", "c2"), planAll.toStart.map { it.account.id })
+
+            val swapPlan = selectTowerSpeedSwapPlan(
+                accounts = listOf(
+                    AccountRecord(id = "t1", username = "t1", password = "1", enabled = true, autoConfig = AutoConfig(thap = true, afterDailyEnabled = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 5.0, towerSpeedDate = vnDate, towerFirstMeasureAt = 1L)),
+                    AccountRecord(id = "t2", username = "t2", password = "1", enabled = true, autoConfig = AutoConfig(thap = true, afterDailyEnabled = true), dailyProgress = DailyProgress(farmDoneDate = vnDate, towerSpeedFpm = 25.0, towerSpeedDate = vnDate, towerFirstMeasureAt = 1L))
+                ),
+                runningAccounts = listOf(AccountRecord(id = "t1", username = "t1", password = "1", enabled = true, autoConfig = AutoConfig(thap = true, afterDailyEnabled = true))),
+                runtimesById = mapOf("t1" to WorkerRuntimeState(accountId = "t1", status = "RUNNING", towerSampleReady = true, towerLiveFpm = 5.0, towerLatestFloor = 100)),
+                proxyGroups = emptyList(),
+                settings = updated,
+                vnDate = vnDate,
+                nowMs = 2L * 24L * 3_600_000L
+            )
+            assertTrue(swapPlan.swaps.isEmpty())
+
+            val bossAllOnline = selectBossHkWavePlan(
+                accounts = listOf(
+                    AccountRecord(id = "b1", username = "b1", password = "1", enabled = true, dailyProgress = DailyProgress(bossHkKillsDate = vnDate, bossHkSlotsDone = listOf("2026-12-15_720"))),
+                    AccountRecord(id = "b2", username = "b2", password = "1", enabled = true)
+                ),
+                runningAccounts = listOf(
+                    AccountRecord(id = "b1", username = "b1", password = "1", enabled = true),
+                    AccountRecord(id = "b2", username = "b2", password = "1", enabled = true)
+                ),
+                proxyGroups = emptyList(),
+                settings = updated.copy(maxAccountsPerIp = 8),
+                bossWindow = com.volam.cloneandroid.core.BossHkWindow(true, "FIGHT", 720, "2026-12-15_720"),
+                vnDate = vnDate
+            )
+            assertTrue(bossAllOnline.pendingQueueIds.isEmpty())
+            assertTrue(bossAllOnline.toStop.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
