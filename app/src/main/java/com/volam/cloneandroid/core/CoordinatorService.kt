@@ -678,18 +678,29 @@ class CoordinatorService : Service() {
             "rareDrop" -> {
                 val d = msg.optJSONObject("data") ?: return
                 val name = d.optString("n", "")
-                if (name.isNotEmpty()) {
-                    val kind = if (d.optString("k") == "dp") "Đồ Phổ" else "Trang Bị Hoàng Kim"
+                if (name.isNotEmpty() && d.optString("k") == "dp") {
                     val accRare = store.getAccount(accountId)
-                    store.addRareLootEntry(
+                    val vnClock = getVnClock()
+                    val bossWinNow = getBossHkWindow(prepMinutes = 3, durationMinutes = BOSS_HK_DURATION_MIN)
+                    val curAct = (rt.telemetry.optString("actionStatus").ifBlank { rt.telemetry.optString("actualMode") }).lowercase()
+                    val dpSource = when {
+                        curAct.contains("lbst") || curAct.contains("sát thủ") -> "Boss HK (LBST)"
+                        bossWinNow.active -> "Boss HK (giờ)"
+                        curAct.contains("dã tẩu") || curAct.contains("quest") || curAct.contains("dt") -> "Dã Tẩu"
+                        else -> "Nhặt được"
+                    }
+                    val added = store.addRareLootEntry(
                         accountId = accountId,
                         username = accRare?.username ?: "",
                         charName = rt.charName.ifBlank { accRare?.charName ?: "" },
-                        kind = kind,
+                        kind = "Đồ Phổ",
                         itemName = name,
-                        vnDate = getVnClock().vnDate
+                        source = dpSource,
+                        vnDate = vnClock.vnDate
                     )
-                    logMsg(accountId, "🎁 Nhặt được $kind: $name!", "success")
+                    if (added) {
+                        logMsg(accountId, "🎁 [$dpSource] Đồ Phổ: $name!", "success")
+                    }
                 }
             }
             "inGameAutoTgd" -> {
@@ -725,6 +736,31 @@ class CoordinatorService : Service() {
                 if (lbstKills > 0) {
                     val vnDate = getVnClock().vnDate
                     store.recordAccountLbstBossKill(accountId, vnDate, lbstKills)
+                }
+                val newRareArr = d.optJSONArray("newRareLoots")
+                if (newRareArr != null && newRareArr.length() > 0) {
+                    val vnNow = getVnClock().vnDate
+                    val accRare = store.getAccount(accountId)
+                    for (ri in 0 until newRareArr.length()) {
+                        val rl = newRareArr.optJSONObject(ri) ?: continue
+                        val rName = rl.optString("itemName", "")
+                        val rKind = rl.optString("kind", "")
+                        if (rName.isBlank() || rKind.isBlank()) continue
+                        val rSrc = rl.optString("source", "")
+                        val added = store.addRareLootEntry(
+                            accountId = accountId,
+                            username = accRare?.username ?: "",
+                            charName = rt.charName.ifBlank { accRare?.charName ?: "" },
+                            kind = rKind,
+                            itemName = rName,
+                            source = rSrc,
+                            vnDate = vnNow
+                        )
+                        if (added) {
+                            val srcTxt = if (rSrc.isNotBlank()) " [$rSrc]" else ""
+                            logMsg(accountId, "🎁$srcTxt $rKind: $rName!", "success")
+                        }
+                    }
                 }
                 val accTel = store.getAccount(accountId)
                 val vnDateTel = getVnClock().vnDate
@@ -1727,12 +1763,35 @@ class CoordinatorService : Service() {
         return dbHit || liveHit
     }
 
+    private fun checkVnMidnightRollover(vnDate: String) {
+        if (!store.rolloverDailyStatsIfNeeded(vnDate)) return
+        recordedMissSlotIds.clear()
+        synchronized(bossTimedOutIds) { bossTimedOutIds.clear() }
+        bossTimedOutSlotId = ""
+        completedBossSlotId = ""
+        synchronized(bossSlotDurationsSec) {
+            bossSlotDurationsSec.clear()
+            bossTodayDurationsSec.clear()
+            bossStatsSlotId = ""
+            bossStatsDate = vnDate
+        }
+        towerSlowCooldownUntil.clear()
+        for (rt in workers.values) {
+            rt.towerTrackDate = vnDate
+            rt.towerLatestFloor = -1
+            rt.towerMeasureStartFloor = -1
+        }
+        logMsg(null, "🌅 Sang ngày mới ($vnDate · 00:00 VN) — Đã tự động reset toàn bộ thống kê ngày, KNB dồn ngày & Boss HK!", "success")
+        emitState()
+    }
+
     private suspend fun runSchedulerStep() {
+        val vnClock = getVnClock()
+        checkVnMidnightRollover(vnClock.vnDate)
         val settings = store.getSettings()
         val topo = getEffectiveTopology()
         val accounts = topo.accounts
         val proxyGroups = topo.proxyGroups
-        val vnClock = getVnClock()
         val bossWin = if (settings.bossHkSchedulerEnabled) {
             getBossHkWindow(prepMinutes = settings.bossHkPrepMinutes, durationMinutes = BOSS_HK_DURATION_MIN)
         } else {
@@ -2354,8 +2413,10 @@ class CoordinatorService : Service() {
         val onlinePlayingCount = accounts.count { (workers[it.id]?.status) in listOf("RUNNING", "TRANSFERRING") }
         val loggingInCount = accounts.count { (workers[it.id]?.status) in listOf("STARTING", "LOGGING_IN") }
         val pausedVisibleCount = accounts.count { workers[it.id]?.status == "PAUSED_VISIBLE" }
-        val knbSentToday = accounts.sumOf { if (it.stats.dailyDate == vnClock.vnDate) it.stats.knbSentToday else 0L }
-        val itemsSentToday = accounts.sumOf { if (it.stats.dailyDate == vnClock.vnDate) it.stats.itemsSentToday else 0 }
+        val cloneAccountsForFunnel = accounts.filter { it.role != "MAIN" }
+        val funnelPool = cloneAccountsForFunnel.ifEmpty { accounts }
+        val knbSentToday = funnelPool.sumOf { if (it.stats.dailyDate == vnClock.vnDate) it.stats.knbSentToday else 0L }
+        val itemsSentToday = funnelPool.sumOf { if (it.stats.dailyDate == vnClock.vnDate) it.stats.itemsSentToday else 0 }
         val missesArr = JSONArray()
         for (a in enabledAccounts) {
             for ((slotKey, reason) in a.dailyProgress.bossHkMissReasons) {

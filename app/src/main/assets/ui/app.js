@@ -23,6 +23,60 @@ try {
   auditExpandAll = localStorage.getItem('vlm_audit_expand_v1') === '1';
 } catch {}
 
+// Anti-click-swallow & SSE render throttling
+let pointerDownActive = false;
+let lastPointerUpAt = 0;
+let sseRenderTimer = null;
+let sseRenderPending = false;
+let lastRenderAt = 0;
+let lastProxyEditSig = '';
+
+function isUiClickProtected() {
+  return pointerDownActive || activeRowDrag || activeAuditResize || (Date.now() - lastPointerUpAt < 320);
+}
+
+function flushPendingSseRender() {
+  if (!sseRenderPending) return;
+  if (isUiClickProtected()) {
+    if (!sseRenderTimer) {
+      sseRenderTimer = setTimeout(() => { sseRenderTimer = null; flushPendingSseRender(); }, 180);
+    }
+    return;
+  }
+  sseRenderPending = false;
+  lastRenderAt = Date.now();
+  renderAll();
+}
+
+function scheduleSseRender() {
+  sseRenderPending = true;
+  if (isUiClickProtected()) {
+    if (!sseRenderTimer) {
+      sseRenderTimer = setTimeout(() => { sseRenderTimer = null; flushPendingSseRender(); }, 200);
+    }
+    return;
+  }
+  const wait = Math.max(0, 450 - (Date.now() - lastRenderAt));
+  if (wait <= 10) {
+    flushPendingSseRender();
+  } else if (!sseRenderTimer) {
+    sseRenderTimer = setTimeout(() => { sseRenderTimer = null; flushPendingSseRender(); }, wait);
+  }
+}
+
+document.addEventListener('pointerdown', () => { pointerDownActive = true; }, true);
+const onPointerRelease = () => {
+  if (!pointerDownActive) return;
+  pointerDownActive = false;
+  lastPointerUpAt = Date.now();
+  if (sseRenderPending && !sseRenderTimer) {
+    sseRenderTimer = setTimeout(() => { sseRenderTimer = null; flushPendingSseRender(); }, 340);
+  }
+};
+document.addEventListener('pointerup', onPointerRelease, true);
+document.addEventListener('pointercancel', onPointerRelease, true);
+window.addEventListener('blur', () => { pointerDownActive = false; });
+
 // Draft state preserves unsaved user edits across SSE refreshes and tab switches
 let draftAcc = null;
 let dirtyAcc = false;
@@ -332,6 +386,8 @@ function renderTableAndSummary() {
       const keepPin = acc.keepRunningAfterDaily ? ' 📌' : '';
       const transferTarget = acc.transferConfig?.targetMainCharName ? ` · Dồn→${acc.transferConfig.targetMainCharName}` : '';
 
+      const knbTodayRow = acc.stats?.dailyDate === vnDate ? (Number(acc.stats?.knbSentToday) || 0) : 0;
+      const itemsTodayRow = acc.stats?.dailyDate === vnDate ? (Number(acc.stats?.itemsSentToday) || 0) : 0;
       return `<tr class="${rowCls}" data-acc-id="${esc(acc.id)}">
         <td class="c"><input type="checkbox" data-act="toggle-enabled" data-id="${esc(acc.id)}" ${acc.enabled ? 'checked' : ''} title="Bật/tắt chạy tự động" /></td>
         <td><span class="drag-grip" title="Kéo thả để sắp xếp thứ tự">⋮⋮</span>${savedIdx + 1}</td>
@@ -341,7 +397,7 @@ function renderTableAndSummary() {
         <td class="n">${fmtNum(rt.knb)}</td>
         <td class="n">${rt.gold ? `${fmtNum(rt.gold)}v` : '0'}</td>
         <td title="${esc(actInfo.title)}">${actInfo.html}</td>
-        <td class="n" title="${acc.stats?.totalItemsSent || 0} đồ · ${acc.stats?.totalTransfers || 0} lần">${acc.stats?.totalKnbSent ? fmtNum(acc.stats.totalKnbSent) : '–'}</td>
+        <td class="n" title="Hôm nay: ${fmtNum(knbTodayRow)} KNB (+${itemsTodayRow} đồ) · Tổng tích lũy: ${fmtNum(acc.stats?.totalKnbSent || 0)} KNB (${acc.stats?.totalItemsSent || 0} đồ · ${acc.stats?.totalTransfers || 0} lần)">${knbTodayRow > 0 ? fmtNum(knbTodayRow) : '–'}</td>
         <td class="n">${rt.heapMb ? `${rt.heapMb} MB` : '–'}</td>
       </tr>`;
     }).join('');
@@ -527,9 +583,17 @@ function captureActiveTabIntoDraft() {
 }
 
 function renderTabButtons() {
+  const r1 = document.getElementById('tabRow1');
+  const r2 = document.getElementById('tabRow2');
   const mkBtn = ([id, label]) => `<button class="${id === activeTab ? 'on' : ''}" data-tab="${id}">${label}</button>`;
-  document.getElementById('tabRow1').innerHTML = TABS_ROW1.map(mkBtn).join('');
-  document.getElementById('tabRow2').innerHTML = TABS_ROW2.map(mkBtn).join('');
+  if (r1 && !r1.children.length) r1.innerHTML = TABS_ROW1.map(mkBtn).join('');
+  if (r2 && !r2.children.length) r2.innerHTML = TABS_ROW2.map(mkBtn).join('');
+  [r1, r2].forEach((row) => {
+    if (!row) return;
+    row.querySelectorAll('button[data-tab]').forEach((btn) => {
+      btn.classList.toggle('on', btn.dataset.tab === activeTab);
+    });
+  });
 }
 
 function formatShortVnHm(tsMs) {
@@ -1032,12 +1096,13 @@ function renderSummaryTab(body) {
       ${auditExpandAll ? '' : '<div id="auditResizer" class="audit-resizer" title="Kéo lên / xuống để chỉnh chiều cao Sổ Kiểm Toán (nhấp đúp để mặc định)"></div>'}`
     : '<div class="note">Chưa có tài khoản để kiểm toán.</div>';
 
-  const lootList = Array.isArray(state.rareLootHistory) ? state.rareLootHistory : [];
+  const lootList = (Array.isArray(state.rareLootHistory) ? state.rareLootHistory : []).filter((it) => it && it.kind !== 'Trang Bị Hoàng Kim');
+  const lootKindIcon = (k) => (k === 'Đồ Phổ' ? '📜' : (k === 'Đồ HKMP' ? '👑' : (k === 'Nhẫn +Kỹ năng' ? '💍' : '🎁')));
   const lootHtml = lootList.length > 0
     ? `<div id="rareLootWrap" style="max-height:110px;overflow:auto;border:1px solid #dce6f2;background:#f8fbff;padding:4px 7px;">
-        ${lootList.slice(0, 40).map((it) => `<div style="font-size:11px;line-height:1.45;"><span class="note" style="margin:0 5px 0 0;">[${esc(formatShortVnHm(it.at))}]</span><b>${esc(it.charName || it.username)}</b>: <span style="color:#0b5cad;font-weight:600;">${esc(it.kind)} — ${esc(it.itemName)}</span></div>`).join('')}
+        ${lootList.slice(0, 40).map((it) => `<div style="font-size:11px;line-height:1.45;"><span class="note" style="margin:0 5px 0 0;">[${esc(formatShortVnHm(it.at))}]</span><b>${esc(it.charName || it.username)}</b>: <span style="color:#0b5cad;font-weight:600;">${lootKindIcon(it.kind)} ${esc(it.kind)} — ${esc(it.itemName)}</span>${it.source ? ` <span class="badge-mini info">Nguồn: ${esc(it.source)}</span>` : ''}</div>`).join('')}
       </div>`
-    : '<div class="note">Chưa ghi nhận chiến lợi phẩm hiếm (Đồ Phổ / Hoàng Kim) nào.</div>';
+    : '<div class="note">Chưa ghi nhận chiến lợi phẩm hiếm (Đồ Phổ / Nhẫn +Kỹ năng / Đồ HKMP) nào.</div>';
 
   body.innerHTML = `
     <fieldset><legend>Thống kê chuẩn 1 ngày (${esc(qSum.vnDate || 'Hôm nay')}) · Toàn phiên</legend>
@@ -1170,10 +1235,7 @@ function renderActiveTab(forceFormRefresh = false) {
   } else if (activeTab === 'summary') {
     renderSummaryTab(body);
   } else {
-    const isEditingInside = body.contains(document.activeElement) && document.activeElement !== body;
-    const isSettingsTab = activeTab === 'android';
-    const hasUnsaved = isSettingsTab ? dirtySettings : (activeTab === 'tower' ? (dirtyAcc || dirtySettings) : dirtyAcc);
-    if (!forceFormRefresh && body.dataset.renderedTab === activeTab && body.dataset.renderedAcc === (acc?.id || '') && (hasUnsaved || isEditingInside || Boolean(autoSaveTimer))) {
+    if (!forceFormRefresh && body.dataset.renderedTab === activeTab && body.dataset.renderedAcc === (acc?.id || '')) {
       if (activeTab === 'acc') {
         const listEl = document.getElementById('accIpShiftList');
         if (listEl) {
@@ -2017,8 +2079,12 @@ document.getElementById('btnRunBulk').onclick = async () => {
 };
 
 // Proxy Manager (HTTP / SOCKS5 + Auto-Pool + Test IP on Android)
-function renderProxyListEdit() {
-  document.getElementById('proxyListEdit').innerHTML = (state.proxyGroups || []).map((g) => {
+function renderProxyListEdit(force = false) {
+  const groups = state.proxyGroups || [];
+  const sig = JSON.stringify(groups.map((g) => [g.id, g.name, g.proxyUrl, g.maxOnline, g.autoPool, g.socksBridged]));
+  if (!force && sig === lastProxyEditSig) return;
+  lastProxyEditSig = sig;
+  document.getElementById('proxyListEdit').innerHTML = groups.map((g) => {
     const desc = g.proxyUrl ? esc(g.proxyUrl) : 'Mạng WiFi / 4G trực tiếp của điện thoại';
     const badges = [];
     if (g.autoPool) badges.push('<span class="badge-mini ok">Auto-Pool</span>');
@@ -2157,7 +2223,7 @@ function connectEvents() {
     try {
       state = JSON.parse(ev.data);
       if (!dirtySettings) draftSettings = cloneJson(state.settings, {});
-      renderAll();
+      scheduleSseRender();
     } catch {}
   });
   es.addEventListener('log', (ev) => {

@@ -1275,7 +1275,7 @@ object JsScripts {
     }
   }
 
-  var actualSentKnb = knbToSend > 0 ? Math.max(0, knbBefore - knbNow) : 0;
+  var actualSentKnb = knbToSend > 0 ? Math.min(knbToSend, Math.max(0, knbBefore - knbNow)) : 0;
   var actualSentItems = selected.length > 0 ? Math.max(0, Math.min(selected.length, invCountBefore - invCountNow)) : 0;
   if (actualSentItems === 0 && selected.length > 0 && formCleared && !errMsg && (knbToSend === 0 || actualSentKnb > 0)) {
     actualSentItems = selected.length;

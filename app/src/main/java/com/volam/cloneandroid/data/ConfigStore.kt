@@ -12,6 +12,7 @@ class ConfigStore(private val dataDir: File) {
     val sessionsDir = File(dataDir, "sessions")
 
     private var settings: AppSettings = AppSettings()
+    private var lastStatsVnDate: String = currentVnDate()
     private val proxyGroups: MutableList<ProxyGroup> = mutableListOf(ProxyGroup.defaultDirect())
     private val accounts: MutableList<AccountRecord> = mutableListOf()
     private val rareLootHistory: MutableList<RareLootEntry> = mutableListOf()
@@ -30,6 +31,7 @@ class ConfigStore(private val dataDir: File) {
         }
         try {
             val parsed = JSONObject(dbFile.readText(Charsets.UTF_8))
+            lastStatsVnDate = parsed.optString("lastStatsVnDate", "").trim().ifBlank { currentVnDate() }
             var loadedSettings = AppSettings.fromJson(parsed.optJSONObject("settings"))
             var migrated = false
             if (loadedSettings.deviceIdSeed.isBlank()) {
@@ -83,6 +85,7 @@ class ConfigStore(private val dataDir: File) {
         ensureDirs()
         val root = JSONObject().apply {
             put("version", 1)
+            put("lastStatsVnDate", lastStatsVnDate)
             put("settings", settings.toJson())
             put("proxyGroups", JSONArray().apply { proxyGroups.forEach { put(it.toJson()) } })
             put("accounts", JSONArray().apply { accounts.forEach { put(it.toJson(maskPassword = false)) } })
@@ -775,10 +778,27 @@ class ConfigStore(private val dataDir: File) {
         charName: String,
         kind: String,
         itemName: String,
+        source: String = "",
         vnDate: String = "",
         at: Long = System.currentTimeMillis()
     ): Boolean = synchronized(lock) {
-        if (itemName.isBlank()) return@synchronized false
+        val cleanName = itemName.trim()
+        val cleanKind = kind.trim()
+        if (cleanName.isEmpty()) return@synchronized false
+        if (cleanKind == "Trang Bị Hoàng Kim") return@synchronized false
+        val cleanSrc = source.trim()
+        val dupIdx = rareLootHistory.indexOfFirst {
+            it.accountId == accountId &&
+                it.itemName.equals(cleanName, ignoreCase = true) &&
+                kotlin.math.abs(at - it.at) <= 15_000L
+        }
+        if (dupIdx >= 0) {
+            if (cleanSrc.isNotEmpty() && rareLootHistory[dupIdx].source.isEmpty()) {
+                rareLootHistory[dupIdx] = rareLootHistory[dupIdx].copy(source = cleanSrc)
+                saveLocked()
+            }
+            return@synchronized false
+        }
         rareLootHistory.add(
             0,
             RareLootEntry(
@@ -787,8 +807,9 @@ class ConfigStore(private val dataDir: File) {
                 accountId = accountId,
                 username = username,
                 charName = charName,
-                kind = kind,
-                itemName = itemName.trim()
+                kind = cleanKind,
+                itemName = cleanName,
+                source = cleanSrc
             )
         )
         while (rareLootHistory.size > 120) rareLootHistory.removeAt(rareLootHistory.lastIndex)
@@ -796,7 +817,41 @@ class ConfigStore(private val dataDir: File) {
         true
     }
 
-    fun listRareLootHistory(): List<RareLootEntry> = synchronized(lock) { rareLootHistory.toList() }
+    fun listRareLootHistory(): List<RareLootEntry> = synchronized(lock) {
+        rareLootHistory.filter { it.kind != "Trang Bị Hoàng Kim" }
+    }
+
+    fun rolloverDailyStatsIfNeeded(vnDate: String = ""): Boolean = synchronized(lock) {
+        val d = vnDate.ifBlank { currentVnDate() }.trim()
+        if (d.isEmpty() || lastStatsVnDate == d) return@synchronized false
+        lastStatsVnDate = d
+        for (i in accounts.indices) {
+            val acc = accounts[i]
+            accounts[i] = acc.copy(
+                stats = acc.stats.copy(
+                    dailyDate = d,
+                    knbSentToday = 0L,
+                    itemsSentToday = 0,
+                    transfersToday = 0,
+                    runDate = d,
+                    runSecondsToday = 0L
+                ),
+                dailyProgress = acc.dailyProgress.copy(
+                    farmDoneDate = "",
+                    towerDoneDate = "",
+                    towerFloorToday = 0,
+                    bossHkSlotsDone = emptyList(),
+                    bossHkKillsDate = d,
+                    bossHkKillsToday = 0,
+                    lbstBossHkDate = d,
+                    lbstBossHkKillsToday = 0,
+                    bossHkMissReasons = emptyMap()
+                )
+            )
+        }
+        saveLocked()
+        true
+    }
 
     fun clearRareLootHistory(): Int = synchronized(lock) {
         val n = rareLootHistory.size

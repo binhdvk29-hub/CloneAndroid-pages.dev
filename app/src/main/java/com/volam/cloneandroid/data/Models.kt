@@ -348,7 +348,8 @@ data class RareLootEntry(
     val username: String = "",
     val charName: String = "",
     val kind: String = "",
-    val itemName: String = ""
+    val itemName: String = "",
+    val source: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("at", at)
@@ -358,6 +359,7 @@ data class RareLootEntry(
         put("charName", charName)
         put("kind", kind)
         put("itemName", itemName)
+        put("source", source)
     }
 
     companion object {
@@ -372,7 +374,8 @@ data class RareLootEntry(
                 username = obj.optString("username", ""),
                 charName = obj.optString("charName", ""),
                 kind = obj.optString("kind", ""),
-                itemName = name
+                itemName = name,
+                source = obj.optString("source", "").trim()
             )
         }
     }

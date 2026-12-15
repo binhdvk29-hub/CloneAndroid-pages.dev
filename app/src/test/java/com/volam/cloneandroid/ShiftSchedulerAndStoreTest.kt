@@ -1405,6 +1405,29 @@ class ShiftSchedulerAndStoreTest {
             assertEquals("https://github.com/binhdvk29-hub/CloneAndroid-pages.dev/releases/download/v1.2.16/CloneAndroid-v1.2.16.apk", parsedAssets["apkUrl"])
             assertEquals("CloneAndroid-v1.2.16.apk", parsedAssets["apkName"])
             assertEquals("js-bundle.zip", parsedAssets["jsName"])
+
+            // RareLoot source + generic gold filter + midnight rollover test
+            val acc = store.upsertAccount(org.json.JSONObject().put("username", "clone_rare").put("password", "1").put("role", "CLONE"))
+            assertFalse(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Trang Bị Hoàng Kim", "HK chung"))
+            val tBase = 1_765_800_000_000L
+            assertTrue(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Đồ Phổ", "Đồ Phổ Vũ Khí", "", "2026-12-15", tBase))
+            assertFalse(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Đồ Phổ", "Đồ Phổ Vũ Khí", "Boss HK (LBST)", "2026-12-15", tBase + 2000L))
+            assertTrue(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Đồ HKMP", "Định Quốc Kiếm", "Boss HK (giờ)", "2026-12-15", tBase + 20000L))
+            assertTrue(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Nhẫn +Kỹ năng", "Vô Danh Chỉ (+1 Tất cả KN)", "Dã Tẩu", "2026-12-15", tBase + 40000L))
+            assertEquals("Boss HK (LBST)", store.listRareLootHistory().last().source)
+
+            store.recordTransferStats(acc.id, 0L, 4000L, 3, "2026-12-15")
+            store.markAccountBossSlotDone(acc.id, "2026-12-15_720", "2026-12-15")
+            store.recordAccountLbstBossKill(acc.id, "2026-12-15", 2)
+            assertTrue(store.rolloverDailyStatsIfNeeded("2099-01-02"))
+            assertFalse(store.rolloverDailyStatsIfNeeded("2099-01-02"))
+            val accAfterRoll = store.getAccount(acc.id)!!
+            assertEquals(0L, accAfterRoll.stats.knbSentToday)
+            assertEquals(4000L, accAfterRoll.stats.totalKnbSent)
+            assertEquals(0, accAfterRoll.dailyProgress.bossHkKillsToday)
+            assertEquals(0, accAfterRoll.dailyProgress.lbstBossHkKillsToday)
+            val uiJsText = listOf(File("app/src/main/assets/ui/app.js"), File("src/main/assets/ui/app.js")).first { it.exists() }.readText(Charsets.UTF_8)
+            assertTrue(uiJsText.contains("scheduleSseRender") && uiJsText.contains("pointerDownActive"))
         } finally {
             dir.deleteRecursively()
         }
