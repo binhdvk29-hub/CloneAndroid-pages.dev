@@ -1428,6 +1428,11 @@ class ShiftSchedulerAndStoreTest {
             assertEquals(0, accAfterRoll.dailyProgress.lbstBossHkKillsToday)
             val uiJsText = listOf(File("app/src/main/assets/ui/app.js"), File("src/main/assets/ui/app.js")).first { it.exists() }.readText(Charsets.UTF_8)
             assertTrue(uiJsText.contains("scheduleSseRender") && uiJsText.contains("pointerDownActive"))
+            val tplText = listOf(File("app/src/main/assets/js/autopilot-template.js"), File("src/main/assets/js/autopilot-template.js")).first { it.exists() }.readText(Charsets.UTF_8)
+            assertTrue(tplText.contains("function getLiveCombatBlocker(I)"))
+            assertTrue(tplText.contains("satInProgressNow"))
+            assertTrue(tplText.contains("blockerSettling"))
+            assertTrue(tplText.contains("h5TwSt.run.mode !== 'tw'"))
         } finally {
             dir.deleteRecursively()
         }
