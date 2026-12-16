@@ -785,7 +785,7 @@ class ConfigStore(private val dataDir: File) {
         val cleanName = itemName.trim()
         val cleanKind = kind.trim()
         if (cleanName.isEmpty()) return@synchronized false
-        if (cleanKind == "Trang Bị Hoàng Kim") return@synchronized false
+        if (cleanKind == "Trang Bị Hoàng Kim" || cleanKind == "Đồ HKMP") return@synchronized false
         val cleanSrc = source.trim()
         val dupIdx = rareLootHistory.indexOfFirst {
             it.accountId == accountId &&
@@ -818,7 +818,7 @@ class ConfigStore(private val dataDir: File) {
     }
 
     fun listRareLootHistory(): List<RareLootEntry> = synchronized(lock) {
-        rareLootHistory.filter { it.kind != "Trang Bị Hoàng Kim" }
+        rareLootHistory.filter { it.kind != "Trang Bị Hoàng Kim" && it.kind != "Đồ HKMP" }
     }
 
     fun rolloverDailyStatsIfNeeded(vnDate: String = ""): Boolean = synchronized(lock) {

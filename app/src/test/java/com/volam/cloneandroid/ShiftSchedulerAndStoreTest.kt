@@ -1188,7 +1188,7 @@ class ShiftSchedulerAndStoreTest {
 
         // VN sect normalization, 4-mode Tower & event checklist without __ALL_OTHERS__
         assertTrue(tpl.contains("effTowerMode === 'CORNER'"))
-        assertTrue(tpl.contains("koDeadElapsed >= 35000"))
+        assertTrue(tpl.contains("koDeadElapsed >= 6000") && tpl.contains("koDeadElapsed >= 75000"))
         assertTrue(tpl.contains("wantSaver"))
         assertTrue(!tpl.contains("rpcBlockedByDhb"))
         assertTrue(uiJs.contains("dnlCat"))
@@ -1412,7 +1412,8 @@ class ShiftSchedulerAndStoreTest {
             val tBase = 1_765_800_000_000L
             assertTrue(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Đồ Phổ", "Đồ Phổ Vũ Khí", "", "2026-12-15", tBase))
             assertFalse(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Đồ Phổ", "Đồ Phổ Vũ Khí", "Boss HK (LBST)", "2026-12-15", tBase + 2000L))
-            assertTrue(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Đồ HKMP", "Định Quốc Kiếm", "Boss HK (giờ)", "2026-12-15", tBase + 20000L))
+            assertFalse(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Đồ HKMP", "Định Quốc Kiếm", "Boss HK (giờ)", "2026-12-15", tBase + 20000L))
+            assertTrue(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Đồ Phổ HKMP", "Đồ Phổ Định Quốc Kiếm", "Boss HK (giờ)", "2026-12-15", tBase + 20000L))
             assertTrue(store.addRareLootEntry(acc.id, "clone_rare", "NV", "Nhẫn +Kỹ năng", "Vô Danh Chỉ (+1 Tất cả KN)", "Dã Tẩu", "2026-12-15", tBase + 40000L))
             assertEquals("Boss HK (LBST)", store.listRareLootHistory().last().source)
 

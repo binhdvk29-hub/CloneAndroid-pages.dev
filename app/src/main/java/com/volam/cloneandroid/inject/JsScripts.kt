@@ -1016,7 +1016,7 @@ object JsScripts {
   function parseUnboundKnb(raw) {
     var left = String(raw || '').split('🔒')[0].trim();
     if (!left) return 0;
-    var m = left.match(/([\d.,]+)\s*(v[ạa]n|[kmb])?/i);
+    var m = left.match(/([\d.,]+)\s*(?:(v[ạa]n|[kmb])(?![a-zA-Z]))?/i);
     if (!m) return 0;
     var numStr = m[1];
     var unit = (m[2] || '').toLowerCase();
