@@ -1434,6 +1434,62 @@ class ShiftSchedulerAndStoreTest {
             assertTrue(tplText.contains("satInProgressNow"))
             assertTrue(tplText.contains("blockerSettling"))
             assertTrue(tplText.contains("h5TwSt.run.mode !== 'tw'"))
+            assertTrue(tplText.contains("MU_TIER_MAP"))
+            assertTrue(tplText.contains("h5Get('sellUnmatched')"))
+            assertTrue(uiJsText.contains("id=\"aPbMu\"") && uiJsText.contains("id=\"aPbMuFloor\"") && uiJsText.contains("id=\"aPbMuClass\"") && uiJsText.contains("id=\"aPbMuAutoSell\"") && uiJsText.contains("id=\"aPbMuSellTier\""))
+
+            val muAcc = store.upsertAccount(
+                JSONObject()
+                    .put("username", "clone_mu_android")
+                    .put("password", "1")
+                    .put("role", "CLONE")
+                    .put("autoConfig", JSONObject()
+                        .put("pb", false)
+                        .put("pbMu", true)
+                        .put("pbMuFloor", 9)
+                        .put("pbMuClass", "mg")
+                        .put("pbMuAutoSell", true)
+                        .put("pbMuSellTier", 3)
+                    )
+            )
+            assertTrue(muAcc.autoConfig.pbMu)
+            assertEquals(7, muAcc.autoConfig.pbMuFloor)
+            assertEquals("MG", muAcc.autoConfig.pbMuClass)
+            assertTrue(muAcc.autoConfig.pbMuAutoSell)
+            assertEquals(3, muAcc.autoConfig.pbMuSellTier)
+
+            val tMu = 1_765_850_000_000L
+            val muRt = com.volam.cloneandroid.data.WorkerRuntimeState(
+                accountId = muAcc.id,
+                status = "RUNNING",
+                autoInstalled = true,
+                startedAt = tMu - 180_000L,
+                telemetry = JSONObject()
+                    .put("level", 190)
+                    .put("dtDone", true)
+                    .put("pbDone", true)
+                    .put("pbMuDone", false)
+                    .put("pbMuRem", 5)
+                    .put("pbMuServerConfirmed", true)
+                    .put("knbDone", 0)
+                    .put("knbServerConfirmed", true)
+                    .put("dhbInBag", 0)
+                    .put("dhbBagServerConfirmed", true)
+                    .put("tbkDone", true)
+                    .put("stDone", true)
+                    .put("lienDauDone", true)
+                    .put("quaDone", true)
+                    .put("khanDone", true)
+            )
+            val muEval = com.volam.cloneandroid.core.evaluateAccountFarmDone(
+                account = muAcc,
+                runtime = muRt,
+                settings = store.getSettings(),
+                vnDate = "2026-12-22",
+                nowMs = tMu
+            )
+            assertFalse(muEval.done)
+            assertTrue(muEval.waitingFor.any { it.contains("PB MU (còn 5)") })
         } finally {
             dir.deleteRecursively()
         }

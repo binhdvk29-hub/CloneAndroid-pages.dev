@@ -156,6 +156,7 @@ class ConfigStore(private val dataDir: File) {
     private fun didEnableNewDailyActivity(prevAc: AutoConfig, nextAc: AutoConfig): Boolean {
         if ((!prevAc.dt && nextAc.dt) ||
             (!prevAc.pb && nextAc.pb) ||
+            (!prevAc.pbMu && nextAc.pbMu) ||
             (!prevAc.tbk && nextAc.tbk) ||
             (!prevAc.st && nextAc.st) ||
             (!prevAc.lienDau && nextAc.lienDau)

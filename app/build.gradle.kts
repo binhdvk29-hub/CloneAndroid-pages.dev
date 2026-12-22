@@ -14,8 +14,8 @@ android {
         applicationId = "com.volam.cloneandroid"
         minSdk = 28
         targetSdk = 35
-        versionCode = 36
-        versionName = "1.2.22"
+        versionCode = 37
+        versionName = "1.2.23"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

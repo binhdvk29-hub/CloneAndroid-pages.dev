@@ -540,6 +540,12 @@ fun evaluateAccountFarmDone(
         if (pbServerConfirmed) (tel.optBoolean("pbDone", false) && pbRem <= 0)
         else tel.optBoolean("pbDone", false)
     )
+    val pbMuServerConfirmed = tel.optBoolean("pbMuServerConfirmed", false)
+    val pbMuRem = tel.optInt("pbMuRem", 0)
+    val pbMuOk = onlyTower || !ac.pbMu || lowLevel || tel.optBoolean("pbMuNotOpen", false) || (
+        if (pbMuServerConfirmed) (tel.optBoolean("pbMuDone", false) && pbMuRem <= 0)
+        else tel.optBoolean("pbMuDone", false)
+    )
 
     val knbCap = ac.knbMua.coerceIn(0, 1000)
     val knbServerConfirmed = tel.optBoolean("knbServerConfirmed", false)
@@ -597,11 +603,11 @@ fun evaluateAccountFarmDone(
     val quaOk = onlyTower || !ac.qua || (!tel.has("quaDone") || tel.optBoolean("quaDone", true))
     val khanOk = onlyTower || !ac.khan || lowLevel || (!tel.has("khanDone") || tel.optBoolean("khanDone", true))
 
-    val phase1Done = dtOk && pbOk && knbOk && dhbExchangedOk && dhbOpenedOk && ldOk && tbkOk && stOk && quaOk && khanOk
+    val phase1Done = dtOk && pbOk && pbMuOk && knbOk && dhbExchangedOk && dhbOpenedOk && ldOk && tbkOk && stOk && quaOk && khanOk
     val effectiveNeedTower = needsTower && !deferTower
     val towerOk = !effectiveNeedTower || towerDonePersisted || tel.optBoolean("towerDone", false)
 
-    if (tgdWaitNoon && dtOk && pbOk && dhbExchangedOk && ldOk && tbkOk && stOk && quaOk && khanOk) {
+    if (tgdWaitNoon && dtOk && pbOk && pbMuOk && dhbExchangedOk && ldOk && tbkOk && stOk && quaOk && khanOk) {
         return FarmDoneEval(done = true, phase1Done = false, reason = "DEFER_TGD_12H", waitingFor = listOf("Chờ TGD 12:00"))
     }
 
@@ -610,6 +616,7 @@ fun evaluateAccountFarmDone(
     val waitingFor = mutableListOf<String>()
     if (!dtOk) waitingFor.add("DT")
     if (!pbOk) waitingFor.add(if (pbRem > 0) "PB (còn $pbRem)" else "PB")
+    if (!pbMuOk) waitingFor.add(if (pbMuRem > 0) "PB MU (còn $pbMuRem)" else "PB MU")
     if (!knbOk) waitingFor.add("KNB")
     if (!dhbExchangedOk) waitingFor.add("ĐHB")
     if (!dhbOpenedOk) waitingFor.add(if (dhbInBag > 0) "Mở ĐHB ($dhbInBag)" else "Mở ĐHB")
@@ -647,6 +654,10 @@ fun hasIncompleteServerConfirmedDaily(account: AccountRecord, tel: JSONObject): 
     val pbRem = tel.optInt("pbRem", 0)
     if (ac.pb && !lowLevel && tel.optBoolean("pbServerConfirmed", false) && (!tel.optBoolean("pbDone", false) || pbRem > 0)) {
         reasons.add(if (pbRem > 0) "PB (còn $pbRem)" else "PB")
+    }
+    val pbMuRem = tel.optInt("pbMuRem", 0)
+    if (ac.pbMu && !lowLevel && !tel.optBoolean("pbMuNotOpen", false) && tel.optBoolean("pbMuServerConfirmed", false) && (!tel.optBoolean("pbMuDone", false) || pbMuRem > 0)) {
+        reasons.add(if (pbMuRem > 0) "PB MU (còn $pbMuRem)" else "PB MU")
     }
     val knbCap = ac.knbMua.coerceIn(0, 1000)
     val knbDone = tel.optInt("knbDone", 0)

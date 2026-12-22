@@ -29,6 +29,11 @@ data class AutoConfig(
     val tt2: Boolean = true,
     val tt2Mua: Boolean = false,
     val pb: Boolean = true,
+    val pbMu: Boolean = false,
+    val pbMuFloor: Int = 0,
+    val pbMuClass: String = "",
+    val pbMuAutoSell: Boolean = true,
+    val pbMuSellTier: Int = 1,
     val wb: Boolean = false,
     val afterDailyEnabled: Boolean = true,
     val afterDailyFarm: Boolean = true,
@@ -79,6 +84,11 @@ data class AutoConfig(
         put("tt2", tt2)
         put("tt2Mua", tt2Mua)
         put("pb", pb)
+        put("pbMu", pbMu)
+        put("pbMuFloor", pbMuFloor.coerceIn(0, 7))
+        put("pbMuClass", normalizeMuClass(pbMuClass))
+        put("pbMuAutoSell", pbMuAutoSell)
+        put("pbMuSellTier", pbMuSellTier.coerceIn(1, 5))
         put("wb", wb)
         put("afterDailyEnabled", afterDailyEnabled)
         put("afterDailyFarm", afterDailyFarm)
@@ -150,6 +160,11 @@ data class AutoConfig(
             tt2 = if (patch.has("tt2")) patch.optBoolean("tt2", tt2) else tt2,
             tt2Mua = if (patch.has("tt2Mua")) patch.optBoolean("tt2Mua", tt2Mua) else tt2Mua,
             pb = if (patch.has("pb")) patch.optBoolean("pb", pb) else pb,
+            pbMu = if (patch.has("pbMu")) patch.optBoolean("pbMu", pbMu) else pbMu,
+            pbMuFloor = if (patch.has("pbMuFloor")) patch.optInt("pbMuFloor", pbMuFloor).coerceIn(0, 7) else pbMuFloor.coerceIn(0, 7),
+            pbMuClass = if (patch.has("pbMuClass")) normalizeMuClass(patch.optString("pbMuClass", pbMuClass)) else normalizeMuClass(pbMuClass),
+            pbMuAutoSell = if (patch.has("pbMuAutoSell")) patch.optBoolean("pbMuAutoSell", pbMuAutoSell) else pbMuAutoSell,
+            pbMuSellTier = if (patch.has("pbMuSellTier")) patch.optInt("pbMuSellTier", pbMuSellTier).coerceIn(1, 5) else pbMuSellTier.coerceIn(1, 5),
             wb = if (patch.has("wb")) patch.optBoolean("wb", wb) else wb,
             afterDailyEnabled = if (patch.has("afterDailyEnabled")) patch.optBoolean("afterDailyEnabled", afterDailyEnabled) else afterDailyEnabled,
             afterDailyFarm = if (patch.has("afterDailyFarm")) patch.optBoolean("afterDailyFarm", afterDailyFarm) else afterDailyFarm,
@@ -184,6 +199,13 @@ data class AutoConfig(
     }
 
     companion object {
+        private val VALID_MU_CLASSES = setOf("DK", "DW", "ELF", "MG", "DL")
+
+        fun normalizeMuClass(raw: String?): String {
+            val u = (raw ?: "").trim().uppercase()
+            return if (VALID_MU_CLASSES.contains(u)) u else ""
+        }
+
         fun defaultForRole(role: String): AutoConfig {
             val isMain = role.equals("MAIN", ignoreCase = true)
             return AutoConfig(
@@ -197,6 +219,11 @@ data class AutoConfig(
             dt = true,
             ldtMua = true,
             pb = true,
+            pbMu = false,
+            pbMuFloor = 0,
+            pbMuClass = "",
+            pbMuAutoSell = true,
+            pbMuSellTier = 1,
             wb = false,
             knbMua = 1000,
             knbGiu = 0,
