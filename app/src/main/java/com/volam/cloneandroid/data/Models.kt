@@ -16,6 +16,7 @@ data class AutoConfig(
     val theGiaoDichPendingPush: Boolean = false,
     val dt: Boolean = true,
     val ldtMua: Boolean = true,
+    val ldtBuyQty: Int = 1,
     val k2k: Int = 0,
     val pd: Boolean = true,
     val st: Boolean = true,
@@ -71,6 +72,7 @@ data class AutoConfig(
         put("theGiaoDichPendingPush", theGiaoDichPendingPush)
         put("dt", dt)
         put("ldtMua", ldtMua)
+        put("ldtBuyQty", normalizeLdtBuyQty(ldtBuyQty))
         put("k2k", k2k)
         put("pd", pd)
         put("st", st)
@@ -147,6 +149,7 @@ data class AutoConfig(
             theGiaoDichPendingPush = nextTgdPending,
             dt = if (patch.has("dt")) patch.optBoolean("dt", dt) else dt,
             ldtMua = if (patch.has("ldtMua")) patch.optBoolean("ldtMua", ldtMua) else ldtMua,
+            ldtBuyQty = if (patch.has("ldtBuyQty")) normalizeLdtBuyQty(patch.optInt("ldtBuyQty", ldtBuyQty)) else normalizeLdtBuyQty(ldtBuyQty),
             k2k = if (patch.has("k2k")) patch.optInt("k2k", k2k) else k2k,
             pd = if (patch.has("pd")) patch.optBoolean("pd", pd) else pd,
             st = if (patch.has("st")) patch.optBoolean("st", st) else st,
@@ -206,6 +209,8 @@ data class AutoConfig(
             return if (VALID_MU_CLASSES.contains(u)) u else ""
         }
 
+        fun normalizeLdtBuyQty(v: Int): Int = if (v >= 10) 10 else 1
+
         fun defaultForRole(role: String): AutoConfig {
             val isMain = role.equals("MAIN", ignoreCase = true)
             return AutoConfig(
@@ -218,6 +223,7 @@ data class AutoConfig(
             on = true,
             dt = true,
             ldtMua = true,
+            ldtBuyQty = 1,
             pb = true,
             pbMu = false,
             pbMuFloor = 0,

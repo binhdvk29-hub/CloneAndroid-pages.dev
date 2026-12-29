@@ -9,7 +9,7 @@ import org.json.JSONObject
 import java.io.File
 
 object JsScripts {
-    const val SCRIPT_VER = "vlmauto-107"
+    const val SCRIPT_VER = "vlmauto-108"
 
     @Volatile
     private var cachedTemplate: String? = null

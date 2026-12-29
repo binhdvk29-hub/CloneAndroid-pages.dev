@@ -467,7 +467,12 @@ function captureActiveTabIntoDraft() {
       ck('aOn', 'on');
       ck('aGd', 'theGiaoDich');
       ck('aDt', 'dt');
-      ck('aLdtMua', 'ldtMua');
+      const ldt1El = document.getElementById('aLdtMua1');
+      const ldt10El = document.getElementById('aLdtMua10');
+      if (ldt1El || ldt10El) {
+        ac.ldtMua = Boolean(ldt1El?.checked || ldt10El?.checked);
+        ac.ldtBuyQty = ldt10El?.checked ? 10 : 1;
+      }
       ck('aPd', 'pd');
       ck('aSt', 'st');
       ck('aPb', 'pb');
@@ -739,7 +744,11 @@ function renderAutoTab(body, acc) {
         <label class="ck"><input type="checkbox" id="aOn" ${ac.on ? 'checked' : ''} /> Bật AutoPilot cho tài khoản này</label>
         <label class="ck" style="color:#0b5cad;font-weight:600;" title="Chu kỳ 12h hôm trước → 12h hôm sau (tiết kiệm 200 KNB khóa mỗi 2 ngày, đồng bộ 2 chiều với game)"><input type="checkbox" id="aGd" ${ac.theGiaoDich ? 'checked' : ''} /> 🧠 Tự mua Thẻ Giao Dịch Thông Minh (12h→12h · đồng bộ game)</label>
         <label class="ck"><input type="checkbox" id="aDt" ${ac.dt ? 'checked' : ''} /> Dã Tẩu</label>
-        <label class="ck"><input type="checkbox" id="aLdtMua" ${ac.ldtMua ? 'checked' : ''} /> Tự mua Lệnh bài Dã Tẩu (KNB khóa)</label>
+        <div class="form-row" style="gap:10px;align-items:center;">
+          <span class="note" style="margin:0;">Mua LBDT (KNB khóa):</span>
+          <label class="ck" style="margin:0;"><input type="checkbox" id="aLdtMua1" ${ac.ldtMua && (Number(ac.ldtBuyQty) >= 10 ? 10 : 1) === 1 ? 'checked' : ''} /> Mua 1</label>
+          <label class="ck" style="margin:0;"><input type="checkbox" id="aLdtMua10" ${ac.ldtMua && Number(ac.ldtBuyQty) >= 10 ? 'checked' : ''} /> Mua 10</label>
+        </div>
         <label class="ck"><input type="checkbox" id="aPd" ${ac.pd ? 'checked' : ''} /> Tự mở bình Phúc Duyên &amp; Rương lấy LB</label>
         <div class="form-row">
           <label class="ck" style="margin:0"><input type="checkbox" id="aSt" ${ac.st ? 'checked' : ''} /> Boss Sát Thủ</label>
@@ -825,6 +834,12 @@ function renderAutoTab(body, acc) {
   };
   document.querySelectorAll('.dnlCat').forEach((el) => el.addEventListener('change', updateDnlHint));
   updateDnlHint();
+  const ldt1Toggle = document.getElementById('aLdtMua1');
+  const ldt10Toggle = document.getElementById('aLdtMua10');
+  if (ldt1Toggle && ldt10Toggle) {
+    ldt1Toggle.addEventListener('change', () => { if (ldt1Toggle.checked) ldt10Toggle.checked = false; });
+    ldt10Toggle.addEventListener('change', () => { if (ldt10Toggle.checked) ldt1Toggle.checked = false; });
+  }
 }
 
 function renderMailTab(body, acc) {
